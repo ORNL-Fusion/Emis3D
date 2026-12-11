@@ -6,6 +6,8 @@ radDist type of a shot, checked when it is loaded and expanded into the
 settings each radDist is built with.
 """
 
+from pathlib import Path
+
 import pytest
 import yaml
 
@@ -75,6 +77,42 @@ def test_simulation_files_resolve_next_to_the_config(tmp_path):
         (str(tmp_path / "a.json"), 1), (str(tmp_path / "a.json"), 2), ("/abs/b.json", 1), ("/abs/b.json", 2)]
 
 
+def sim(tmp_path, **block):
+    path = tmp_path / "raddists.yaml"
+    path.write_text(yaml.safe_dump({**BASE, "types": {"sim": {"distType": "M3DC1", **block}}}))
+    L = RadDistLibrary.load(path)
+    return [(Path(s["sourceFile"]).name, s["timestep"]) for s in L.shape_sets(L.types[0])]
+
+
+def test_a_file_name_with_timestep_in_it_is_one_file_per_timestep(tmp_path):
+    assert sim(tmp_path, files=["data/run_{timestep:03d}.txt"], timesteps=[7, 12]) == [("run_007.txt", 7), ("run_012.txt", 12)]
+    assert sim(tmp_path, files=["run_{timestep}.txt"], timesteps=3) == [("run_3.txt", 3)]
+    # --- beside a file that holds every timestep: that one is still built for each
+    assert sim(tmp_path, files=["whole.json", "run_{timestep:03d}.txt"], timesteps=[1, 2]) == [
+        ("whole.json", 1), ("whole.json", 2), ("run_001.txt", 1), ("run_002.txt", 2)]
+
+
+def test_all_timesteps_are_those_with_a_file(tmp_path):
+    data = tmp_path / "data {x}"                                              # other braces in the path are not the timestep's
+    data.mkdir()
+    for name in ("run_010.txt", "run_007.txt", "run_0011.txt", "run_abc.txt", "other_008.txt", "run_009.txt.bak"):
+        (data / name).write_text("{}")
+    assert sim(tmp_path, files=["data {x}/run_{timestep:03d}.txt"], timesteps="all") == [("run_007.txt", 7), ("run_010.txt", 10)]
+    with pytest.raises(FileNotFoundError, match="no file matches"):
+        sim(tmp_path, files=["data {x}/nothing_{timestep:03d}.txt"], timesteps="all")
+
+
+@pytest.mark.parametrize("block, match", [
+    ({"files": ["whole.json"], "timesteps": "all"}, "needs {timestep} in every file name"),
+    ({"files": ["run_{timestep}.txt", "whole.json"], "timesteps": "all"}, r"\['whole.json'\] have none"),
+    ({"files": ["run_{timestep}.txt"], "timesteps": "every"}, "timesteps must be whole numbers, or 'all'"),
+    ({"files": ["run_{timestep}.txt"], "timesteps": [1, 2.5]}, "timesteps must be whole numbers, or 'all'"),
+])
+def test_simulation_timesteps_are_checked(tmp_path, block, match):
+    with pytest.raises(ValueError, match=match):
+        sim(tmp_path, **block)
+
+
 def test_select_by_name_and_enabled():
     L = lib({"ring": {"distType": "ElongatedRing", "sigma_R": 0.2, "sigma_z": 0.2},
              "tube": {"distType": "SquareTube", "dR": 0.1, "dz": 0.1, "enabled": False}})
@@ -117,7 +155,5 @@ def test_every_problem_is_reported_at_once():
 
 
 def test_the_shipped_example_loads():
-    from pathlib import Path
-
     L = RadDistLibrary.load(Path(__file__).parents[1] / "examples" / "radDist" / "raddists_example.yaml")
     assert [t.name for t in L.select()] == ["elongatedRing", "helical"]

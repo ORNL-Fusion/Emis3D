@@ -105,6 +105,53 @@ def at_bounds(values: dict, bounds: dict, rel_tol: float = 1e-3) -> list[str]:
     return flags
 
 
+# ---------------------------------------------------------------------------
+# Steps between neighbouring times (emis3d.smooth)
+# ---------------------------------------------------------------------------
+
+FULL_TURN_PARAMS = ("theta_center", "asym_angle")  # poloidal angles: -180 and 180 deg are the same place
+
+
+def step_sizes(bounds: dict, step: float, steps: dict | None = None) -> dict:
+    """
+    The allowed step of every searched parameter between neighbouring times:
+    a fraction of its range. `step` is the fraction for all of them, `steps`
+    overrides it per parameter, by its own name or a composite's prefixed
+    one (spray_s also sets spot_spray_s; spot_spray_s only that one).
+    """
+    out = {}
+    for name, (lo, hi) in bounds.items():
+        fraction = float(step)
+        for key, value in (steps or {}).items():
+            if name.endswith("_" + key):
+                fraction = float(value)
+        if name in (steps or {}):
+            fraction = float(steps[name])
+        out[name] = fraction * (hi - lo)
+    return out
+
+
+def step_between(name: str, a: float, b: float, bounds: dict) -> float:
+    """a - b for one parameter; the short way round for a poloidal angle whose range is the full turn."""
+    d = float(a) - float(b)
+    lo, hi = bounds.get(name, (0.0, 0.0))
+    if any(name == p or name.endswith("_" + p) for p in FULL_TURN_PARAMS) and hi - lo >= 360.0 - 1e-9:
+        d = (d + 180.0) % 360.0 - 180.0
+    return d
+
+
+def step_residuals(values: dict, neighbours: list, sigma: dict, bounds: dict) -> np.ndarray:
+    """One residual per parameter and neighbouring time: the step between them over its allowed size."""
+    rows = [step_between(name, values[name], q[name], bounds) / sigma[name]
+            for q in neighbours for name in sigma if name in values and q.get(name) is not None and sigma[name] > 0]
+    return np.array(rows, dtype=float)
+
+
+def step_penalty(values: dict, neighbours: list, sigma: dict, bounds: dict) -> float:
+    """The sum of squares of step_residuals: what a time adds to chi2 for differing from its neighbours."""
+    return float(np.sum(step_residuals(values, neighbours, sigma, bounds) ** 2))
+
+
 @dataclass
 class ParametricResult:
     model: str
@@ -120,6 +167,7 @@ class ParametricResult:
     amplitude: dict = field(default_factory=dict)  # absolute amplitude(s); the fitted a values are relative to the data's peak
     toroidal: dict = field(default_factory=dict)  # step scale: {"locations_deg": [...], "amplitudes": [...] (relative)}
     components: list = field(default_factory=list)  # composites: per component {name, model, values, amplitudes}
+    penalty: float = 0.0  # refine with neighbours: what the steps to them add to chi2 (chi2 and aic are the data's alone)
 
     def summary(self) -> str:
         parts = [f"{k} {v:.4g}" + (f" +- {self.stderr[k]:.2g}" if self.stderr.get(k) else "") for k, v in self.values.items()]
@@ -361,8 +409,13 @@ class ParametricFit:
     def search(self, seed: int = 0, maxiter: int = 60, popsize: int = 12, tol: float = 1e-3, progress=None,
                start: dict | None = None) -> ParametricResult:
         """Global search on the coarsest matrix, then a least-squares polish on the finest."""
+        best, stage = self.global_search(seed=seed, maxiter=maxiter, popsize=popsize, tol=tol, progress=progress, start=start)
+        return self.refine(self.matrices[-1], best, progress=progress, stages=[stage])
+
+    def global_search(self, seed: int = 0, maxiter: int = 60, popsize: int = 12, tol: float = 1e-3, progress=None,
+                      start: dict | None = None) -> tuple[dict, dict]:
+        """Differential evolution on the coarsest matrix: (the searched parameters' best values, the stage's record)."""
         say = progress or (lambda text: None)
-        stages = []
         lo = np.array([self.bounds[n][0] for n in self.names])
         hi = np.array([self.bounds[n][1] for n in self.names])
 
@@ -382,12 +435,33 @@ class ParametricFit:
                                     polish=False, **cast(Any, extra))
         best = dict(zip(self.names, de.x, strict=True))
         chi2_0, a0 = self.chi2(G0, best)
-        stages.append({"matrix": G0.grid.describe(), "evaluations": self.evaluations, "chi2": chi2_0, "seconds": round(time.perf_counter() - t0, 1)})
+        stage = {"matrix": G0.grid.describe(), "evaluations": self.evaluations, "chi2": chi2_0, "seconds": round(time.perf_counter() - t0, 1)}
         say(f"  global search ({G0.grid.describe()}): chi2/N {chi2_0 / max(self.n_data, 1):.2f} after {self.evaluations} evaluations, "
             f"{time.perf_counter() - t0:.0f} s")
+        return best, stage
 
-        # --- Stage 2: least squares on the finest matrix, amplitude free, for the covariance
-        G1 = self.matrices[-1]
+    def refine(self, G1, best: dict, progress=None, stages: list | None = None, neighbours: list | None = None,
+               sigma: dict | None = None) -> ParametricResult:
+        """
+        Least squares on one matrix from a starting point, amplitudes free: the
+        polish of a search (on the finest matrix, for the covariance), or a
+        local fit of its own (emis3d.smooth).
+
+        neighbours: the searched parameters' values at the neighbouring times
+        (a list of dicts). Each adds, for every parameter with an allowed step
+        in `sigma` (step_sizes), the residual (value - neighbour's) / step: the
+        fit is then pulled towards its neighbours as hard as the steps are
+        small. The result's chi2 and aic remain those of the data, the steps'
+        share is its penalty, and its covariance is that of the fit given the
+        neighbours.
+        """
+        say = progress or (lambda text: None)
+        stages = list(stages or [])
+        lo = np.array([self.bounds[n][0] for n in self.names])
+        hi = np.array([self.bounds[n][1] for n in self.names])
+        best = {n: float(best[n]) for n in self.names}
+        near = [q for q in (neighbours or []) if q]
+        steps = {n: v for n, v in (sigma or {}).items() if n in self.names}
         t0 = time.perf_counter()
         self.evaluations = 0
         rows, d, sig = self._rows[id(G1)]
@@ -403,13 +477,17 @@ class ParametricFit:
             vals = {n: p[n].value for n in self.names}
             X = self.design(G1, vals)
             a = np.array([p[n].value for n in self.amp_names])
-            return (d - self._scale_ref(d, X.sum(axis=1)) * (X @ a)) / sig
+            res = (d - self._scale_ref(d, X.sum(axis=1)) * (X @ a)) / sig
+            return np.concatenate([res, step_residuals(vals, near, steps, self.bounds)]) if near else res
 
         fit = minimize(residual, pars, method="least_squares")
         fitted = cast(Any, fit).params
         values = {n: float(fitted[n].value) for n in list(self.names) + self.amp_names}
         stderr = {n: (float(fitted[n].stderr) if fitted[n].stderr is not None else None) for n in values}
-        chi2_1 = float(fit.chisqr)
+        pen = step_penalty(values, near, steps, self.bounds) if near else 0.0
+        chi2_1 = max(float(fit.chisqr) - pen, 0.0)
+        n_free = len(self.names) + len(self.amp_names)
+        aic = float(len(d) * np.log(max(chi2_1, 1e-300) / len(d)) + 2 * n_free) if near else float(fit.aic)  # the data's alone
         stages.append({"matrix": G1.grid.describe(), "evaluations": self.evaluations, "chi2": chi2_1, "seconds": round(time.perf_counter() - t0, 1)})
         say(f"  polish ({G1.grid.describe()}): chi2/N {chi2_1 / max(self.n_data, 1):.2f} after {self.evaluations} evaluations, "
             f"{time.perf_counter() - t0:.0f} s")
@@ -427,8 +505,8 @@ class ParametricFit:
         toroidal = {"locations_deg": list(self.step_deg), "amplitudes": [values[n] for n in self.amp_names]} if self.step_deg else {}
         self._apply(values)
         return ParametricResult(model=self.model, values=values, stderr=stderr, chi2=chi2_1, n_data=len(d),
-                                aic=float(fit.aic), stages=stages, fit=fit, n_params=len(self.names) + len(self.amp_names),
-                                at_bounds=flags, amplitude=amplitude, toroidal=toroidal)
+                                aic=aic, stages=stages, fit=fit, n_params=n_free,
+                                at_bounds=flags, amplitude=amplitude, toroidal=toroidal, penalty=pen)
 
 
 
@@ -644,8 +722,8 @@ class CompositeFit(ParametricFit):
                 start[comp["phi"]] = own_phi
         return start
 
-    def search(self, *args, **kwargs) -> ParametricResult:
-        result = super().search(*args, **kwargs)
+    def refine(self, *args, **kwargs) -> ParametricResult:
+        result = super().refine(*args, **kwargs)
         comps = []
         for comp in self.comps:
             vals: dict[str, Any] = {p: self._value(result.values, f"{comp['name']}_{p}") for p in comp["shape"]}

@@ -85,7 +85,9 @@ class RunConfig:
     # The parametric solver (emis3d.parametric): {models: [ring, shell, asymshell, helical, tube],
     #  matrices: [low, medium], equilibrium: <g-file>, bounds: {model: {param: [lo, hi]}},
     #  fixed: {model: {param: value}}, maxiter, popsize, seed, supersample,
-    #  transits, substeps, psi_max (the helical model's field-line mapping)}
+    #  transits, substeps, psi_max (the helical model's field-line mapping),
+    #  smooth: {step: 0.1, steps: {param: fraction}, sweeps: 20} (the times fitted together, each parameter allowed
+    #  about that fraction of its range between neighbouring times, so structures do not jump: see emis3d.smooth)}
     parametric: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -174,6 +176,30 @@ class RunConfig:
         default = DECAY_BOUNDS.get(self.scale_def.lower(), DECAY_BOUNDS["exponential"])
         return tuple(self.bounds.get("b", default))  # type: ignore[return-value]
 
+    @staticmethod
+    def _check_smooth(block) -> None:
+        """parametric.smooth: the times fitted together (emis3d.smooth). Absent or false: every time on its own."""
+        if block is None or block is False:
+            return
+
+        def fraction(value) -> bool:
+            return not isinstance(value, bool) and isinstance(value, (int, float)) and 0 < value <= 1
+
+        if not isinstance(block, dict):
+            raise ValueError("parametric.smooth must be a block, e.g. smooth: {step: 0.1} (leave it out to fit every time on its own)")
+        unknown = sorted(set(block) - {"step", "steps", "sweeps"})
+        if unknown:
+            raise ValueError(f"Unknown parametric.smooth options {unknown}; the block takes ['step', 'steps', 'sweeps']")
+        if "step" in block and not fraction(block["step"]):
+            raise ValueError(f"parametric.smooth.step must be a fraction above 0 and at most 1 (the allowed change of a parameter between "
+                             f"neighbouring times, as a fraction of its range), got {block['step']!r}")
+        steps = block.get("steps") or {}
+        if not isinstance(steps, dict) or not all(isinstance(k, str) and fraction(v) for k, v in steps.items()):
+            raise ValueError(f"parametric.smooth.steps must give fractions by parameter name, e.g. {{spray_s: 0.05}}, got {steps!r}")
+        sweeps = block.get("sweeps", 1)
+        if isinstance(sweeps, bool) or not isinstance(sweeps, int) or sweeps < 1:
+            raise ValueError(f"parametric.smooth.sweeps must be a whole number of at least 1, got {sweeps!r}")
+
     def _check_parametric(self) -> None:
         from emis3d.parametric import MODELS
 
@@ -181,7 +207,7 @@ class RunConfig:
         if not p:
             raise ValueError("solver: parametric needs a parametric block (models, matrices, ...)")
         allowed = {"models", "matrices", "equilibrium", "bounds", "fixed", "maxiter", "popsize", "seed", "supersample",
-                   "transits", "substeps", "psi_max", "composites"}
+                   "transits", "substeps", "psi_max", "composites", "smooth"}
         unknown = sorted(set(p) - allowed)
         if unknown:
             hint = " (use models: [ring], a list)" if "model" in unknown else ""
@@ -196,6 +222,7 @@ class RunConfig:
         matrices = p.get("matrices") or ["medium"]
         if not isinstance(matrices, list) or not all(isinstance(m, str) for m in matrices):
             raise ValueError("parametric.matrices must be a list of matrix names (coarsest first), e.g. [low, medium]")
+        self._check_smooth(p.get("smooth"))
         for key in ("bounds", "fixed"):
             block = p.get(key) or {}
             stray = sorted(set(block) - set(MODELS))

@@ -219,11 +219,15 @@ class Emis3D:
                 after_each(t)
         return times
 
-    def _perform_fit(self, evalTime: float, cleanup: bool = False) -> None:
-        """Prepare, fit and post-process one evaluation time."""
+    def _perform_fit(self, evalTime: float, cleanup: bool = False, fitter=None) -> None:
+        """
+        Prepare, fit and post-process one evaluation time. fitter: what makes
+        the parametric candidate, in place of _fit_parametric (emis3d.smooth
+        brings a fit made together with the other times).
+        """
         t_start = time.time()
         if self.config is not None and self.config.solver == "parametric":
-            self._fit_parametric(evalTime=evalTime)
+            (fitter or self._fit_parametric)(evalTime)
         # a composite's toroidal shapes are inside it: the pipeline uses a constant scale for it
         override = getattr(self, "_scale_override", {}).get(evalTime)
         saved = {k: self.info[k] for k in ("scale_def", "vary_peak_rad_location")}
@@ -257,9 +261,31 @@ class Emis3D:
         work as for a library fit. The fit itself is kept in
         self.parametric[evalTime] and copied into bestFits later.
         """
-        import emis3d.radDist as radDist_module
-        from emis3d.parametric import CompositeFit, ParametricFit, comparison_table
-        from emis3d.radDistFitting import RadDistFitting
+        from emis3d.parametric import CompositeFit
+
+        setup = self._parametric_setup(evalTime)
+        cfg, results = setup.cfg, []
+        for model, fit in setup.fits.items():
+            logger.info("→ Parametric fit (%s) at t=%s through %s", model, evalTime, ", ".join(setup.names))
+            start = fit.start_from({r.model: r for r in results}) if isinstance(fit, CompositeFit) else None
+            result = fit.search(seed=int(cfg.get("seed", 0)), maxiter=int(cfg.get("maxiter", 60)), popsize=int(cfg.get("popsize", 12)),
+                                progress=lambda text: logger.info(text), start=start)
+            logger.info("→ %s", result.summary())
+            results.append(result)
+        self._adopt_parametric(evalTime, setup, results)
+
+    def _parametric_setup(self, evalTime: float, only=None):
+        """
+        The fit objects of the run config's parametric models for the data at
+        evalTime (emis3d.parametric.ParametricFit and CompositeFit), not yet
+        fitted: single models first, then composites (which start from their
+        components fitted alone). `only` keeps the models named. Returns a
+        namespace: cfg, names and matrices (coarsest first), fits and
+        templates by model.
+        """
+        from types import SimpleNamespace
+
+        from emis3d.parametric import CompositeFit, ParametricFit
 
         cfg = self.config.parametric
         names, matrices = self._parametric_matrices()
@@ -289,10 +315,10 @@ class Emis3D:
         vary_peak = bool(self.info.get("vary_peak_rad_location", False))
         peak_max = float(self.info.get("peak_shift_max_degrees", 180.0))
         floor = bool(self.info.get("toroidal_floor", False))
-        results, templates, fits = [], {}, {}
+        templates, fits = {}, {}
         # single models first: a composite starts from its components fitted alone
         ordered = [m for m in cfg["models"] if m not in composites] + [m for m in cfg["models"] if m in composites]
-        for model in ordered:
+        for model in (m for m in ordered if only is None or m in only):
             if model in composites:
                 cdef = composites[model]
                 comps = []
@@ -311,17 +337,24 @@ class Emis3D:
                                     bounds=(cfg.get("bounds") or {}).get(model), fixed=fixed, supersample=cfg.get("supersample"),
                                     a_bounds=self.config.amplitude_bounds(), b_bounds=self.config.decay_bounds(),
                                     vary_peak=vary_peak, peak_shift_max_degrees=peak_max, toroidal_floor=floor)
-            logger.info("→ Parametric fit (%s) at t=%s through %s", model, evalTime, ", ".join(names))
-            start = fit.start_from({r.model: r for r in results}) if isinstance(fit, CompositeFit) else None
-            result = fit.search(seed=int(cfg.get("seed", 0)), maxiter=int(cfg.get("maxiter", 60)), popsize=int(cfg.get("popsize", 12)),
-                                progress=lambda text: logger.info(text), start=start)
-            logger.info("→ %s", result.summary())
-            results.append(result)
             templates[model] = template
             fits[model] = fit
+        return SimpleNamespace(cfg=cfg, names=names, matrices=matrices, fits=fits, templates=templates)
 
-        results.sort(key=lambda r: r.aic)
-        result = results[0]
+    def _adopt_parametric(self, evalTime: float, setup, results: list, winner: str | None = None) -> None:
+        """
+        Make one fitted model the single candidate of the normal pipeline at
+        evalTime: the one with the lowest AIC, or `winner` (emis3d.smooth
+        chooses one model for all its times). `results` holds every fitted
+        model's result (ParametricResult), `setup` the fit objects they came
+        from (_parametric_setup).
+        """
+        from emis3d.parametric import CompositeFit, comparison_table
+
+        cfg, matrices, templates, fits = setup.cfg, setup.matrices, setup.templates, setup.fits
+        results = sorted(results, key=lambda r: r.aic)
+        result = next(r for r in results if r.model == winner) if winner else results[0]
+        fits[result.model]._apply(result.values)  # its template at its own result, whatever was fitted after it
         template = templates[result.model]
         best_fit = fits[result.model]
         if not hasattr(self, "_parametric_fits"):

@@ -31,6 +31,14 @@ for a shot, with shared settings at the top and one block per type.
         distType: NIMROD
         files: [nimrod_prad.json]    # relative to this file's folder, or absolute
         timesteps: [40, 41]
+      m3dc1:                         # one file per timestep: {timestep} in the name
+        distType: M3DC1
+        files: ["M3DC1_data/run_{timestep:03d}.txt"]   # run_007.txt for timestep 7 (quoted: it starts no YAML mapping)
+        timesteps: all               # every timestep that has such a file; or a list, [7, 8]
+
+A simulation file without {timestep} in its name is built once for every
+timestep listed, the timestep being a label; one with it is read once per
+timestep, each from its own file.
 
 Every key is checked: an unknown key, a key the type does not use or a
 missing required key is an error naming the type and the key. The radDist
@@ -39,7 +47,9 @@ classes keep their own setting names; radDist_config() translates.
 
 from __future__ import annotations
 
+import glob
 import itertools
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -65,6 +75,25 @@ TYPES = {
     "M3DC1": {"required": ("files", "timesteps"), "optional": {}},
 }
 SIMULATION_TYPES = ("NIMROD", "M3DC1")
+TIMESTEP_FIELD = re.compile(r"\{timestep[^}]*\}")  # {timestep} or {timestep:03d} in a simulation file's name
+ALL_TIMESTEPS = "all"
+
+
+def timestep_file(template: str, timestep: int) -> str:
+    """The file a template names for one timestep ({timestep:03d} -> 007); other braces in the path are left alone."""
+    return TIMESTEP_FIELD.sub(lambda m: m.group(0).format(timestep=int(timestep)), template)
+
+
+def timesteps_with_files(template: str) -> list[int]:
+    """Every timestep that has a file the template names, in increasing order."""
+    parts = TIMESTEP_FIELD.split(template)
+    number = re.compile(r"(\d+)".join(re.escape(part) for part in parts))
+    found = set()
+    for file in glob.glob("*".join(glob.escape(part) for part in parts)):
+        match = number.fullmatch(file)
+        if match and timestep_file(template, int(match.group(1))) == file:  # not run_0007.txt for {timestep:03d}
+            found.add(int(match.group(1)))
+    return sorted(found)
 # Types whose shape does not depend on a start position (a FluxShell is centred on
 # the magnetic axis whatever it is given): one radDist per shape, and no grid needed
 NO_START_POSITION = ("FluxShell",)
@@ -163,7 +192,16 @@ class RadDistLibrary:
         if t.is_simulation:
             base = self.path.parent
             files = [str(p if Path(p).is_absolute() else (base / p).resolve()) for p in _as_list(t.shape["files"])]
-            return [{"sourceFile": f, "timestep": int(ts)} for f in files for ts in _as_list(t.shape["timesteps"])]
+            steps, shapes = t.shape["timesteps"], []
+            for f in files:
+                if not TIMESTEP_FIELD.search(f):  # one file, built for every timestep listed
+                    shapes += [{"sourceFile": f, "timestep": int(ts)} for ts in _as_list(steps)]
+                    continue
+                found = timesteps_with_files(f) if steps == ALL_TIMESTEPS else [int(ts) for ts in _as_list(steps)]
+                if not found:
+                    raise FileNotFoundError(f"types.{t.name}: timesteps is 'all', but no file matches {f}")
+                shapes += [{"sourceFile": timestep_file(f, ts), "timestep": ts} for ts in found]
+            return shapes
         if t.distType == "ElongatedRing":
             import emis3d.util_radDist as Util_radDist
 
@@ -278,6 +316,15 @@ def _parse_type(name: str, block, shared: dict) -> tuple[RadDistType | None, lis
     for k, v in shape.items():
         if isinstance(v, (list, tuple)) and len(v) == 0:
             errors.append(f"{where}{k} is an empty list")
+    if dist in SIMULATION_TYPES and "timesteps" in shape and "files" in shape:
+        steps = shape["timesteps"]
+        if steps == ALL_TIMESTEPS:
+            plain = [str(f) for f in _as_list(shape["files"]) if not TIMESTEP_FIELD.search(str(f))]
+            if plain:
+                errors.append(f"{where}timesteps is 'all', which needs {{timestep}} in every file name (e.g. run_{{timestep:03d}}.txt): "
+                              f"every timestep with such a file is built; {plain} have none")
+        elif not all(isinstance(ts, int) and not isinstance(ts, bool) for ts in _as_list(steps)):
+            errors.append(f"{where}timesteps must be whole numbers, or 'all', got {steps!r}")
     if errors:
         return None, errors
     return RadDistType(name=name, distType=dist, settings=settings, shape=shape, enabled=bool(block.get("enabled", True))), []

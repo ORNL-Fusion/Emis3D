@@ -417,9 +417,109 @@ def _fit_time(t: float) -> tuple[float, str, float]:
     path = e._save_checkpoint(t)
     if path is None:
         raise RuntimeError("the run config needs a shot and a tokamakName to save a time")
-    for store in ("bestFits", "fitData", "fits", "parametric", "parametric_models", "_parametric_fits", "_parametric_radDist", "_scale_override"):
-        getattr(e, store, {}).pop(t, None)  # the time is in the file: free its memory for the next one
+    _release(e, t)
     return t, str(path), time.perf_counter() - start
+
+
+def _release(e, t: float) -> None:
+    """Free a time's memory in a worker process: the time is in its checkpoint file."""
+    for store in ("bestFits", "fitData", "fits", "parametric", "parametric_models", "_parametric_fits", "_parametric_radDist", "_scale_override"):
+        getattr(e, store, {}).pop(t, None)
+
+
+def _smooth_search(t: float) -> dict:
+    """emis3d.smooth.search_time where this process's Emis3D object is."""
+    from emis3d import smooth
+
+    _TIME_WORKER["time"] = t
+    found = smooth.search_time(_TIME_WORKER["emis3d"], t)
+    if not _TIME_WORKER.get("inline"):
+        _release(_TIME_WORKER["emis3d"], t)
+    return found
+
+
+def _smooth_update(t: float, model: str, current: dict, neighbours: list, starts: dict, level: str) -> dict:
+    """emis3d.smooth.update_time where this process's Emis3D object is."""
+    from emis3d import smooth
+
+    _TIME_WORKER["time"] = t
+    result = smooth.update_time(_TIME_WORKER["emis3d"], t, model, current, neighbours, starts, level)
+    if not _TIME_WORKER.get("inline"):
+        _release(_TIME_WORKER["emis3d"], t)
+    return result
+
+
+def _smooth_adopt(t: float, values: dict, neighbours: dict, winner: str, report: dict) -> str | None:
+    """emis3d.smooth.adopt_time where this process's Emis3D object is; a worker hands the time back as a checkpoint file."""
+    from emis3d import smooth
+
+    e = _TIME_WORKER["emis3d"]
+    _TIME_WORKER["time"] = t
+    smooth.adopt_time(e, t, values, neighbours, winner, report)
+    if _TIME_WORKER.get("inline"):
+        if _TIME_WORKER.get("checkpoints"):
+            e._save_checkpoint(t)
+        return None
+    path = e._save_checkpoint(t)
+    if path is None:
+        raise RuntimeError("the run config needs a shot and a tokamakName to save a time")
+    _release(e, t)
+    return str(path)
+
+
+class _SmoothRunner:
+    """Carries out emis3d.smooth.fit_times's jobs: in worker processes (executor), or in this one with its own Emis3D object."""
+
+    JOBS = {"search": _smooth_search, "update": _smooth_update, "adopt": _smooth_adopt}
+
+    def __init__(self, executor=None):
+        self.executor = executor
+
+    def run(self, kind: str, jobs: list) -> list:
+        fn = self.JOBS[kind]
+        if self.executor is None:
+            return [fn(*job) for job in jobs]
+        futures = [self.executor.submit(fn, *job) for job in jobs]
+        try:
+            return [f.result() for f in futures]
+        except BaseException:
+            for f in futures:
+                f.cancel()
+            raise
+
+
+def _fit_times_together(e, run_config: str, times: list, workers: int, keep_checkpoints: bool) -> None:
+    """
+    Fit the times of a parametric run together (the run config's
+    parametric.smooth; emis3d.smooth has the method), in `workers` worker
+    processes or, with one, in this process. The results end up in
+    e.bestFits and e.fitData as after any run, each time with a "smooth"
+    entry saying where its arrangement came from and what agreeing with
+    its neighbours cost.
+    """
+    from emis3d import smooth
+
+    settings = smooth.settings(e.config.parametric)
+    fine = len(e.config.parametric.get("matrices") or ["medium"]) > 1
+    times = [float(t) for t in times]
+    e._build_parametric_mappings()
+    n = min(int(workers), len(times))
+    if n > 1:
+        with ProcessPoolExecutor(max_workers=n, mp_context=multiprocessing.get_context("spawn"),
+                                 initializer=_init_time_worker, initargs=(run_config, e.ws)) as executor:
+            out = smooth.fit_times(times, _SmoothRunner(executor), settings, fine)
+        for path in out["adopted"]:  # in the order of the times
+            e._add_results(path)
+            if not keep_checkpoints:
+                Path(path).unlink(missing_ok=True)
+    else:
+        _TIME_WORKER.update(emis3d=e, inline=True, checkpoints=keep_checkpoints)
+        try:
+            out = smooth.fit_times(times, _SmoothRunner(), settings, fine)
+        finally:
+            _TIME_WORKER.clear()
+    print("Fitted together (parametric.smooth): where each time's arrangement came from, and chi2/N on the coarsest matrix\n"
+          + smooth.table(out["reports"]), flush=True)
 
 
 def _fit_times_in_parallel(e, run_config: str, times: list, workers: int, keep_checkpoints: bool) -> None:
@@ -476,6 +576,10 @@ def run(run_config, workspace=None, workers: int | None = None, times=None, plot
     (_fit_times_in_parallel). One time, or one worker, is fitted in this
     process.
 
+    With parametric.smooth in the run config, the times of a parametric run
+    are fitted together instead of each on its own (_fit_times_together,
+    emis3d.smooth), in the workers or in this process.
+
     The best fits are saved before the figures are drawn, so a figure that
     fails does not lose the fits. With save, every time is also saved on
     its own as soon as it is finished (Emis3D._save_checkpoint), so a run
@@ -489,11 +593,19 @@ def run(run_config, workspace=None, workers: int | None = None, times=None, plot
         e.info["numProcessorsFitting"] = int(workers)
     after_each = e._save_checkpoint if save else None
     n_workers = int((e.info or {}).get("numProcessorsFitting", 1) or 1)
-    todo = []  # the times to share between worker processes, if this run does that
-    if n_workers > 1 and e.config is not None and e.config.solver == "parametric":
-        todo = e.eval_times() if times is None else [float(t) for t in times]
+    todo = []  # the times to share between worker processes or to fit together, if this run does either
+    together = False
+    config = getattr(e, "config", None)
+    if config is not None and config.solver == "parametric":
+        from emis3d import smooth
+
+        together = smooth.settings(config.parametric) is not None
+        if n_workers > 1 or together:
+            todo = e.eval_times() if times is None else [float(t) for t in times]
     try:
-        if len(todo) > 1:
+        if len(todo) > 1 and together:
+            _fit_times_together(e, str(run_config), todo, n_workers, keep_checkpoints=save)
+        elif len(todo) > 1 and n_workers > 1:
             _fit_times_in_parallel(e, str(run_config), todo, n_workers, keep_checkpoints=save)
         elif times is None:
             e._perform_fits(after_each=after_each)
