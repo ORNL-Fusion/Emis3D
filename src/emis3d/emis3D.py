@@ -1013,6 +1013,7 @@ class Emis3D:
             "observed_error": [],
             "boloData": {},
             "boloData_error": {},
+            "boloChannels": {},  # the channel names of boloData, camera by camera (_fit_channel_names)
         }
 
         # --- Average and map the data to a dict
@@ -1065,6 +1066,7 @@ class Emis3D:
             bolo_name = self.channel_order["bolometer_order"][ii]
             self.fitData[evalTime]["boloData"][bolo_name] = temp
             self.fitData[evalTime]["boloData_error"][bolo_name] = temp_e
+            self.fitData[evalTime]["boloChannels"][bolo_name] = list(bolo_chans)
 
         if self.verbose:
             logger.debug("→ Observed data prepared for fitting")
@@ -1939,7 +1941,11 @@ class Emis3D:
         _post_process_bolo_locations.
         """
         tok = tok if tok is not None else getattr(self.bestFits[evalTime].get("radDist"), "tokamak", None)
-        used = {ch for group in self.channel_order["channel_list"] for ch in group} if self.channel_order else set()
+        fitted = self.fitData.get(evalTime, {}).get("boloChannels") if hasattr(self, "fitData") else None
+        if fitted:  # the channels in this time's fit, saved with it
+            used = {ch for group in fitted.values() for ch in group}
+        else:
+            used = {ch for group in self.channel_order["channel_list"] for ch in group} if self.channel_order else set()
         out = {}
         if tok is not None and getattr(tok, "bolometers", None):
             for bolo in tok.bolometers:
@@ -1983,7 +1989,7 @@ class Emis3D:
         """
         data = np.asarray(self.fitData[evalTime]["boloData"][boloName], dtype=float)
         err = np.asarray(self.fitData[evalTime]["boloData_error"][boloName], dtype=float)
-        channels = self._channel_numbers(boloName)
+        channels = self._channel_numbers(boloName, evalTime)
         used = np.isfinite(err) & np.isfinite(data) & (err > 0)
 
         ax.errorbar(channels[used], data[used], yerr=err[used], marker="s", ms=5, c="black", linestyle="none", label="data")
@@ -2109,22 +2115,45 @@ class Emis3D:
         ax.set_title(title, fontsize=10)
         ax.legend(fontsize=8, loc="lower center", framealpha=0.9)
 
-    def _channel_numbers(self, boloName: str) -> np.ndarray:
+    def _fit_channel_names(self, evalTime: float, boloName: str) -> list | None:
         """
-        True channel numbers for a bolometer, taken from the master channel
-        order (self.channel_order) so that channels missing from the data do
-        not shift the numbering. Falls back to 1..N positions for names
-        without trailing digits.
-        """
-        chan_names = None
-        if self.channel_order is not None:
-            for ii, name_ in enumerate(self.channel_order["bolometer_order"]):
-                if name_ == boloName:
-                    chan_names = self.channel_order["channel_list"][ii]
-                    break
+        The names of a camera's channels in the fit at evalTime, in the order
+        of its data (fitData[evalTime]["boloData"][boloName]).
 
+        They are saved with the data (_prepare_data_for_fit), because this
+        object's channel order need not be the one the data were fitted
+        with: it is cut down to the channels the radDists or the geometry
+        matrices have when a fit is made here, and stays whole in an object
+        that only reads fits made elsewhere (a results file, or the worker
+        processes of pipeline.run).
+
+        Results saved before the names were kept fall back on this object's
+        channel order when it has as many channels as the data; None when it
+        does not, as nothing then says which channels the data are.
+        """
+        fit = self.fitData[evalTime]
+        names = (fit.get("boloChannels") or {}).get(boloName)
+        order = getattr(self, "channel_order", None)
+        if names is None and order is not None and boloName in order["bolometer_order"]:
+            names = order["channel_list"][order["bolometer_order"].index(boloName)]
+        if names is None and boloName in (getattr(self, "data", None) or {}).get("observed", {}):
+            names = self.data["observed"][boloName]["channelOrder"]
+        return list(names) if names is not None and len(names) == len(fit["boloData"][boloName]) else None
+
+    def _channel_numbers(self, boloName: str, evalTime: float) -> np.ndarray:
+        """
+        True channel numbers of a camera's data at evalTime, from the names
+        of the channels in that fit (_fit_channel_names), so that channels
+        left out of the fit do not shift the numbering. Falls back to 1..N
+        positions for names without trailing digits, and for results that do
+        not say which channels they hold.
+        """
+        chan_names = self._fit_channel_names(evalTime, boloName)
         if chan_names is None:
-            chan_names = list(self.data["observed"][boloName]["channelOrder"])
+            n = len(self.fitData[evalTime]["boloData"][boloName])
+            logger.warning("%s at t=%s: the results do not name their %d channels and this run's data have another number; "
+                           "numbering them 1 to %d in the figure", boloName, evalTime, n, n)
+            return np.arange(1, n + 1)
 
         numbers = []
         for jj, chan in enumerate(chan_names):
