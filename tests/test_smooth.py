@@ -144,9 +144,10 @@ class Toy:
         return (t, winner, values[winner]["p"])
 
 
-def fit(toy, n, sweeps=20, fine=False):
+def fit(toy, n, sweeps=20, fine=False, reach=None):
     said = []
-    out = smooth.fit_times([float(k) for k in range(n)], toy, {"step": 0.05, "steps": {}, "sweeps": sweeps}, fine, say=said.append)
+    block = {"step": 0.05, "steps": {}, "sweeps": sweeps, **({"reach": reach} if reach else {})}
+    out = smooth.fit_times([float(k) for k in range(n)], toy, block, fine, say=said.append)
     return out, [p for _, _, p in out["adopted"]], said
 
 
@@ -198,6 +199,61 @@ def test_the_objective_never_rises_and_the_sweeps_stop(seed):
     assert updates[-2] + updates[-1] < n                                        # at the end only what a move touched is refitted
 
 
+class Sloppy(Toy):
+    """
+    As a real fit with a poorly determined parameter: a local fit on a time's
+    data alone ends somewhere along a flat valley, never twice on the same
+    point (the allowed step is so small here that no two fits count as one
+    arrangement).
+    """
+
+    def __init__(self, n):
+        super().__init__(1.0 + 0.5 * np.arange(n), [9.5] * n, [50.0] * n, "A" * n, w=5.0, step=0.0005)
+        self.rng = np.random.default_rng(1)
+        self.spread = []
+
+    def run(self, kind, jobs):
+        if kind == "update" and jobs and not jobs[0][3]:                      # without neighbours: the spread stage
+            self.spread.append(len(jobs))
+            assert sum(self.spread) < 5000, "the spread stage is multiplying its own work"
+        return super().run(kind, jobs)
+
+    def update(self, t, model, current, neighbours, starts, level):
+        res = super().update(t, model, current, neighbours, starts, level)
+        if not neighbours:
+            res["values"] = {"p": float(np.clip(current["p"] + self.rng.uniform(-0.4, 0.4), 0, 10))}
+            res["changed"] = True
+        return res
+
+
+def test_an_arrangement_is_tried_once_at_each_time():
+    # It used to be carried back the way it came as well; each return trip ended on a slightly different point,
+    # counted as a new arrangement, and was sent out again: 10, 18, 30, 54, 95, 166, ... local fits per round,
+    # doubling to no end with many times (a run of 40 never finished).
+    n = 12
+    toy = Sloppy(n)
+    _, _, said = fit(toy, n, reach=n)
+    assert toy.spread == list(range(2 * (n - 1), 0, -2))                       # each of the n arrangements one time further out, both ways
+    assert sum(toy.spread) == n * (n - 1)
+    assert any(f"at most {n * (n - 1)} local fits" in line for line in said)
+
+
+def test_reach_limits_how_far_an_arrangement_is_carried():
+    n = 12
+    toy = Sloppy(n)
+    _, _, said = fit(toy, n, reach=3)
+    expected = sum(min(3, k) + min(3, n - 1 - k) for k in range(n))
+    assert len(toy.spread) == 3 and sum(toy.spread) == expected == 60          # against 132 to every time
+    assert any(f"at most {expected} local fits" in line for line in said)
+
+    # --- what it costs: a good arrangement found at the last time only is of use where it is carried to
+    landed = "BBBBBBBA"
+    _, near, _ = fit(Toy(A + [2.6, 2.7], B + [8.0, 8.0], delta=[0.5] * 8, landed=landed), 8, reach=2)
+    _, far, _ = fit(Toy(A + [2.6, 2.7], B + [8.0, 8.0], delta=[0.5] * 8, landed=landed), 8, reach=7)
+    assert far == pytest.approx(A + [2.6, 2.7], abs=0.2)                       # carried to every time: all take it
+    assert near == pytest.approx([8.0] * 8, abs=0.2)                           # carried to two: not worth a jump, the others' is kept
+
+
 def test_choosing_is_exact():
     # three times, two candidates each: every way to choose, against choose_path
     rng = np.random.default_rng(3)
@@ -232,7 +288,7 @@ def run_config(smooth_block):
     return {**RUN, "solver": "parametric", "parametric": {"models": ["ring"], "matrices": ["low"], "smooth": smooth_block}}
 
 
-@pytest.mark.parametrize("block", [{"step": 0.1}, {"step": 1, "steps": {"spray_s": 0.05}, "sweeps": 5}, {}, False, None])
+@pytest.mark.parametrize("block", [{"step": 0.1}, {"step": 1, "steps": {"spray_s": 0.05}, "sweeps": 5, "reach": 3}, {}, False, None])
 def test_smooth_block_is_accepted(block):
     assert RunConfig.from_dict(run_config(block)).parametric["smooth"] == block
     assert (smooth.settings({"smooth": block}) is None) == (not block and block != {"step": 0.1})
@@ -242,6 +298,7 @@ def test_smooth_block_is_accepted(block):
     (0.1, "must be a block"), ({"step": 0}, "smooth.step"), ({"step": 1.5}, "smooth.step"), ({"step": True}, "smooth.step"),
     ({"steps": {"spray_s": 2}}, "smooth.steps"), ({"steps": [0.1]}, "smooth.steps"), ({"sweeps": 0}, "smooth.sweeps"),
     ({"sweeps": 2.5}, "smooth.sweeps"), ({"window": 0.1}, "Unknown parametric.smooth options"),
+    ({"reach": 0}, "smooth.reach"), ({"reach": "all"}, "smooth.reach"),
 ])
 def test_smooth_block_is_checked(block, message):
     with pytest.raises(ValueError, match=message):
@@ -249,7 +306,7 @@ def test_smooth_block_is_checked(block, message):
 
 
 def test_defaults_fill_the_block():
-    assert smooth.settings({"smooth": {"step": 0.2}}) == {"step": 0.2, "steps": {}, "sweeps": 20}
+    assert smooth.settings({"smooth": {"step": 0.2}}) == {"step": 0.2, "steps": {}, "sweeps": 20, "reach": 5}
     assert smooth.settings({"smooth": {}}) is None and smooth.settings({}) is None
 
 

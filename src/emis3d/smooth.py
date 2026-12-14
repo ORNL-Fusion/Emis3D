@@ -24,11 +24,20 @@ How it is solved (fit_times):
                 on the coarsest matrix. Each result is an arrangement the
                 data allow at that time, and what the smoothed fit is
                 compared with afterwards.
-    2. spread   every arrangement is tried at the neighbouring times (a
-                local fit from it, on that time's data alone), and what
-                that gives at theirs, until no time gains a new one. Each
-                time then has a short list: its own and those that reached
-                it from either side.
+    2. spread   every time's arrangement is carried outwards, one time at
+                a step in each direction: a local fit from it on the next
+                time's data alone, then from that result on the time after,
+                up to `reach` times away (parametric.smooth.reach, default
+                5), or until it meets an arrangement that is already there.
+                Each time then has a short list: its own and those that
+                reached it from either side. An arrangement is never carried
+                back the way it came: a local fit seldom ends on exactly the
+                point it started from, so every return trip would look like
+                a new arrangement and the list would double at each step.
+                reach sets most of the cost (about 2 x reach local fits per
+                time and model) and should cover the longest run of times
+                that may have landed badly: a good arrangement helps only
+                where it is carried to.
     3. choose   one arrangement per time, such that the sum above is the
                 lowest of all the ways to choose (exactly, by dynamic
                 programming along the times). This is where a time that
@@ -66,7 +75,7 @@ from emis3d.parametric import CompositeFit, step_between, step_penalty, step_siz
 
 logger = logging.getLogger(__name__)
 
-DEFAULTS = {"step": 0.1, "steps": {}, "sweeps": 20}
+DEFAULTS = {"step": 0.1, "steps": {}, "sweeps": 20, "reach": 5}
 
 
 def settings(parametric_cfg: dict) -> dict | None:
@@ -238,14 +247,20 @@ def fit_times(times: list, runner, smooth: dict, fine: bool, say=print) -> dict:
     models = list(searched[0])
     sigma = {m: searched[0][m]["sigma"] for m in models}
     bounds = {m: searched[0][m]["bounds"] for m in models}
-    lists = {m: [[{"values": dict(found[m]["values"]), "chi2": found[m]["chi2"], "aic": found[m]["aic"], "origin": "own", "fresh": True}]
-                 for found in searched] for m in models}
+    # A candidate: an arrangement at one time. chain: the time whose search found it; going: the way it is
+    # travelling (0 at its own time, where it sets out both ways)
+    lists = {m: [[{"values": dict(found[m]["values"]), "chi2": found[m]["chi2"], "aic": found[m]["aic"], "origin": "own", "fresh": True,
+                   "chain": k, "going": 0}] for k, found in enumerate(searched)] for m in models}
     alone = {m: [found[m]["chi2"] for found in searched] for m in models}
     history = {m: [objective([cands[0] for cands in lists[m]], sigma[m], bounds[m])] for m in models}
     say(f"  searched in {stamp()}")
 
-    # --- 2. Every arrangement tried at the neighbouring times, until no time gains a new one
-    for _ in range(n):
+    # --- 2. Every time's arrangement carried outwards, a time at a step, as far as `reach` or until it meets itself
+    reach = max(int(smooth.get("reach", DEFAULTS["reach"])), 1)
+    most = len(models) * sum(min(reach, k) + min(reach, n - 1 - k) for k in range(n))
+    say(f"  spread: each arrangement is carried up to {min(reach, n - 1)} time(s) either way: at most {most} local fits")
+    tried = 0
+    for _ in range(min(reach, n - 1)):
         jobs, where = [], []
         for m in models:
             for j in range(n):
@@ -253,24 +268,30 @@ def fit_times(times: list, runner, smooth: dict, fine: bool, say=print) -> dict:
                     if not c["fresh"]:
                         continue
                     c["fresh"] = False
-                    for k in (j - 1, j + 1):
-                        if 0 <= k < n and not any(same_arrangement(c["values"], other["values"], sigma[m], bounds[m]) for other in lists[m][k]):
-                            jobs.append((times[k], m, c["values"], [], {"own": c["values"]}, "coarse"))
-                            where.append((m, k, "earlier" if j < k else "later"))
+                    for step in ((-1, 1) if c["going"] == 0 else (c["going"],)):  # onwards only, never back the way it came
+                        k = j + step
+                        if not 0 <= k < n or abs(k - c["chain"]) > reach:
+                            continue
+                        if any(same_arrangement(c["values"], other["values"], sigma[m], bounds[m]) for other in lists[m][k]):
+                            continue  # already there: it has met another time's arrangement, which carries on from here
+                        jobs.append((times[k], m, c["values"], [], {"own": c["values"]}, "coarse"))
+                        where.append((m, k, step, c["chain"]))
         if not jobs:
             break
         gained = 0
-        for (m, k, side), res in zip(where, runner.run("update", jobs), strict=True):
+        for (m, k, step, chain), res in zip(where, runner.run("update", jobs), strict=True):
             if not any(same_arrangement(res["values"], other["values"], sigma[m], bounds[m]) for other in lists[m][k]):
-                lists[m][k].append({"values": dict(res["values"]), "chi2": res["chi2"], "aic": res["aic"], "origin": side, "fresh": True})
+                lists[m][k].append({"values": dict(res["values"]), "chi2": res["chi2"], "aic": res["aic"], "origin": "earlier" if step > 0 else "later",
+                                    "fresh": True, "chain": chain, "going": step})
                 gained += 1
-        say(f"  spread: {len(jobs)} arrangement(s) tried at a neighbouring time, {gained} new there ({stamp()})")
+        tried += len(jobs)
+        say(f"  spread: {len(jobs)} arrangement(s) tried at the next time, {gained} new there; {tried} of at most {most} done ({stamp()})")
 
     # --- 3. One arrangement per time: the lowest chi2 + steps of all the ways to choose
     state = {}
     for m in models:
         path = choose_path(lists[m], sigma[m], bounds[m])
-        state[m] = [{k: v for k, v in lists[m][k][i].items() if k != "fresh"} for k, i in enumerate(path)]
+        state[m] = [{key: v for key, v in lists[m][k][i].items() if key not in ("fresh", "chain", "going")} for k, i in enumerate(path)]
         history[m].append(objective(state[m], sigma[m], bounds[m]))
     taken = sum(s["origin"] != "own" for m in models for s in state[m])
     say(f"  chosen: {taken} of {n * len(models)} fit(s) take an arrangement found at another time")
