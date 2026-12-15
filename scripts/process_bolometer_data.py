@@ -20,7 +20,10 @@ channels x time, channelOrder), and for each one:
   7. writes the processed file in the same format, with the bad channels zeroed
      (Emis3D treats a channel that is zero for the whole shot as bad), a report
      with the reasons and a ready-to-paste run-config block, and plots of every
-     channel (raw and processed) plus an overview.
+     channel (raw and processed) plus an overview. With a zoom window (plots.zoom
+     or --zoom T0 T1) the same plots are also drawn over that window alone, with
+     each axis scaled to what is in it, and each array's signal is plotted against
+     channel at several times of the window, to see how it varies across channels.
 
 Everything is set in a YAML config (see process_bolometer_data_example.yaml
 beside this script); paths in it are relative to the config file. Nothing
@@ -33,7 +36,7 @@ and does the same steps for one array; that saver writes Emis3D-format
 files, and this script can then be run on them (or on any machine's files).
 
 Usage:
-  python scripts/process_bolometer_data.py CONFIG [--show] [--dry-run] [--no-plots]
+  python scripts/process_bolometer_data.py CONFIG [--show] [--dry-run] [--no-plots] [--zoom T0 T1]
 """
 
 from __future__ import annotations
@@ -71,8 +74,12 @@ DEFAULTS = {
         "saturated_fraction": 0.02,  # bad if this fraction of samples sit at the channel's maximum (a plateau)
         "action": "zero",  # zero | nan | keep: what to do with bad channels in the output
     },
-    "plots": {"save": True, "per_channel": True, "overview": True, "columns": 6, "time_window": None},
+    "plots": {"save": True, "per_channel": True, "overview": True, "columns": 6, "time_window": None,
+              "zoom": None,  # [t0, t1]: also draw the plots over this window alone, and the signal against channel within it
+              "zoom_slices": 6},  # times of the zoom window drawn in the signal-against-channel plot
 }
+
+TITLE_WIDTH = 46  # characters of a channel plot's second title line (the panels are narrow)
 
 
 # ---------------------------------------------------------------------------
@@ -351,23 +358,30 @@ def remove_common_mode(time, sig, window, components: int) -> tuple[np.ndarray, 
     return sig - removed, removed
 
 
-def detect_bad(time, sig, noise, channels, settings, spike_mask, unfiltered=None) -> dict:
+def detect_bad(time, sig, noise, channels, settings, spike_mask, unfiltered=None, labels: dict | None = None) -> dict:
     """
     {channel: [reasons]} for the channels that fail any criterion. Zeros and
     saturation are judged on the unfiltered signal (smoothing rounds a
     plateau's edges and hides exact values); flatness and sign on the processed one.
+
+    labels, if a dict is given, is filled with the short form of the same
+    reasons, {channel: ["<setting> <amount>", ...]}: the bad_channels setting
+    that failed, as it is named in the config, and the channel's value of
+    what that setting limits (negative_fraction 0.35 against a limit of 0.2).
     """
     bad: dict = {}
     exact = sig if unfiltered is None else unfiltered
 
-    def flag(i, reason):
+    def flag(i, reason, setting, amount=None):
         bad.setdefault(channels[i], []).append(reason)
+        if labels is not None:
+            labels.setdefault(channels[i], []).append(setting if amount is None else f"{setting} {amount:.2g}")
 
     n = sig.shape[1]
     for ch in settings.get("manual") or []:
         if ch not in channels:
             raise ValueError(f"bad_channels.manual names {ch!r}, which is not in the file ({channels[:3]}...)")
-        flag(channels.index(ch), "listed in bad_channels.manual")
+        flag(channels.index(ch), "listed in bad_channels.manual", "manual")
     finite = np.isfinite(sig)
     zero_frac = np.mean(exact == 0, axis=1)
     nan_frac = 1.0 - np.mean(finite, axis=1)
@@ -375,22 +389,22 @@ def detect_bad(time, sig, noise, channels, settings, spike_mask, unfiltered=None
     ref_std = np.nanmedian(std[std > 0]) if np.any(std > 0) else 0.0
     for i in range(sig.shape[0]):
         if zero_frac[i] >= settings["zero_fraction"]:
-            flag(i, f"zero for {100 * zero_frac[i]:.0f}% of the samples")
+            flag(i, f"zero for {100 * zero_frac[i]:.0f}% of the samples", "zero_fraction", zero_frac[i])
         if nan_frac[i] >= settings["nan_fraction"]:
-            flag(i, f"not finite for {100 * nan_frac[i]:.0f}% of the samples")
+            flag(i, f"not finite for {100 * nan_frac[i]:.0f}% of the samples", "nan_fraction", nan_frac[i])
         elif ref_std > 0 and std[i] < settings["flat_fraction"] * ref_std and zero_frac[i] < settings["zero_fraction"]:
-            flag(i, f"flat: std {std[i]:.3g} is below {settings['flat_fraction']:g} x the median channel std {ref_std:.3g}")
+            flag(i, f"flat: std {std[i]:.3g} is below {settings['flat_fraction']:g} x the median channel std {ref_std:.3g}", "flat_fraction", std[i] / ref_std)
         neg = np.mean(sig[i] < -3.0 * max(noise[i], 1e-300)) if noise[i] > 0 else 0.0
         if neg >= settings["negative_fraction"]:
-            flag(i, f"negative (below -3 x its noise) for {100 * neg:.0f}% of the samples")
+            flag(i, f"negative (below -3 x its noise) for {100 * neg:.0f}% of the samples", "negative_fraction", neg)
         spiky = float(np.mean(spike_mask[i])) if spike_mask is not None else 0.0
         if spiky >= settings["spiky_fraction"]:
-            flag(i, f"spiky: {100 * spiky:.0f}% of the samples are spikes")
+            flag(i, f"spiky: {100 * spiky:.0f}% of the samples are spikes", "spiky_fraction", spiky)
         if n > 10 and np.isfinite(exact[i]).any():
             peak = np.nanmax(exact[i])
             sat = np.mean(exact[i] >= peak - 1e-9 * abs(peak)) if peak > 0 else 0.0
             if sat >= settings["saturated_fraction"] and std[i] > 0:
-                flag(i, f"saturated: {100 * sat:.0f}% of the samples sit at the maximum {peak:.3g}")
+                flag(i, f"saturated: {100 * sat:.0f}% of the samples sit at the maximum {peak:.3g}", "saturated_fraction", sat)
     svd = settings.get("svd") or {}
     if svd.get("enabled") and sig.shape[0] > 3:
         ok_rows = [i for i in range(sig.shape[0]) if channels[i] not in bad]
@@ -400,7 +414,7 @@ def detect_bad(time, sig, noise, channels, settings, spike_mask, unfiltered=None
             for i in ok_rows:
                 ratio = resid[i] / max(noise[i], 1e-300) if noise[i] > 0 else 0.0
                 if ratio > float(svd.get("residual_factor", 4.0)):
-                    flag(i, f"inconsistent with the other channels: SVD residual {ratio:.1f} x its noise")
+                    flag(i, f"inconsistent with the other channels: SVD residual {ratio:.1f} x its noise", "svd residual_factor", ratio)
     return bad
 
 
@@ -409,7 +423,35 @@ def detect_bad(time, sig, noise, channels, settings, spike_mask, unfiltered=None
 # ---------------------------------------------------------------------------
 
 
-def plot_file(out_dir, name, time_raw, raw, time, proc, channels, bad, offset_window, settings, show, errors=None):
+def bad_title(labels: list, width: int = TITLE_WIDTH) -> str:
+    """A bad channel's second title line: 'bad: <setting> <amount>; ...', cut to the panel's width."""
+    text = "bad: " + "; ".join(labels) if labels else "bad"
+    return text if len(text) <= width else text[: width - 1].rstrip("; ") + "\u2026"
+
+
+def limits_within(window, pairs, pad: float = 0.06):
+    """y limits of what a plot shows inside a time window: pairs of (time, values); None if nothing finite is there."""
+    low, high = np.inf, -np.inf
+    for time, values in pairs:
+        inside = np.asarray(values, dtype=float)[..., (time >= window[0]) & (time <= window[1])]
+        inside = inside[np.isfinite(inside)]
+        if inside.size:
+            low, high = min(low, float(inside.min())), max(high, float(inside.max()))
+    if not np.isfinite(low):
+        return None
+    margin = pad * (high - low) if high > low else (abs(high) * pad or 1.0)
+    return low - margin, high + margin
+
+
+def plot_file(out_dir, name, time_raw, raw, time, proc, channels, bad, offset_window, settings, show, errors=None, labels=None):
+    """
+    The plots of one file. labels: the short reasons of the bad channels
+    (detect_bad), for the titles; without them the full reasons are cut short.
+    With settings["zoom"] = [t0, t1] every plot is drawn a second time over
+    that window alone (<name>_overview_zoom.png, <name>_channels_zoom.png),
+    with the y axes scaled to what the window holds, and the processed signal
+    is drawn against channel at several times of it (<name>_slices.png).
+    """
     import matplotlib
 
     if not show:
@@ -419,29 +461,41 @@ def plot_file(out_dir, name, time_raw, raw, time, proc, channels, bad, offset_wi
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     tw = settings.get("time_window")
+    zoom = settings.get("zoom")
+    if zoom is not None:
+        zoom = (float(min(zoom)), float(max(zoom)))
+        if not np.any((time >= zoom[0]) & (time <= zoom[1])):
+            raise ValueError(f"plots.zoom {list(zoom)} holds no sample of {name}: its processed data run from {time[0]:g} to {time[-1]:g}")
+    labels = labels if labels is not None else bad
     saved = []
 
-    if settings.get("overview", True):
+    def finish(fig, file_name):
+        fig.tight_layout()
+        fig.savefig(out_dir / file_name, dpi=120)
+        saved.append(out_dir / file_name)
+        if not show:
+            plt.close(fig)
+
+    def overview(window, zoomed: bool):
         fig, ax = plt.subplots(figsize=(11, 5))
         for i, ch in enumerate(channels):
             style = {"color": "0.6", "ls": "--", "lw": 0.8} if ch in bad else {"lw": 0.9}
             ax.plot(time, proc[i], label=f"{ch}{' (bad)' if ch in bad else ''}", **style)
         if offset_window:
             ax.axvspan(*offset_window, color="0.9", label="offset window")
-        if tw:
-            ax.set_xlim(tw)
+        if window:
+            ax.set_xlim(window)
+        if zoomed:
+            ylim = limits_within(window, [(time, proc)])
+            if ylim:
+                ax.set_ylim(ylim)
         ax.set_xlabel("time")
         ax.set_ylabel("signal (processed)")
-        ax.set_title(f"{name}: {len(channels)} channels, {len(bad)} bad")
+        ax.set_title(f"{name}: {len(channels)} channels, {len(bad)} bad" + (f"  (zoom {window[0]:g} to {window[1]:g})" if zoomed else ""))
         ax.legend(fontsize=6, ncol=4, loc="upper right")
-        fig.tight_layout()
-        p = out_dir / f"{name}_overview.png"
-        fig.savefig(p, dpi=120)
-        saved.append(p)
-        if not show:
-            plt.close(fig)
+        finish(fig, f"{name}_overview{'_zoom' if zoomed else ''}.png")
 
-    if settings.get("per_channel", True):
+    def channel_grid(window, zoomed: bool):
         cols = int(settings.get("columns", 6))
         rows = int(np.ceil(len(channels) / cols))
         fig, axes = plt.subplots(rows, cols, figsize=(3.0 * cols, 2.2 * rows), sharex=True, squeeze=False)
@@ -453,21 +507,56 @@ def plot_file(out_dir, name, time_raw, raw, time, proc, channels, bad, offset_wi
             ax.plot(time, proc[i], color="C3" if ch in bad else "C0", lw=0.9, label="processed")
             if offset_window:
                 ax.axvspan(*offset_window, color="0.92")
-            reasons = "; ".join(bad.get(ch, []))
-            ax.set_title(f"{ch}" + (f"\nBAD: {reasons}" if reasons else ""), fontsize=7, color="C3" if ch in bad else "k")
+            ax.set_title(f"{ch}" + (f"\n{bad_title(labels.get(ch, []))}" if ch in bad else ""), fontsize=7, color="C3" if ch in bad else "k")
             ax.tick_params(labelsize=6)
-            if tw:
-                ax.set_xlim(tw)
+            if window:
+                ax.set_xlim(window)
+            if zoomed:  # each channel scaled to what the window holds of it
+                ylim = limits_within(window, [(time_raw, raw[i]), (time, proc[i])])
+                if ylim:
+                    ax.set_ylim(ylim)
         for j in range(len(channels), rows * cols):
             axes[j // cols][j % cols].axis("off")
         axes[0][0].legend(fontsize=6)
-        fig.suptitle(f"{name}: raw (grey) and processed (blue; red = bad)", fontsize=10)
-        fig.tight_layout()
-        p = out_dir / f"{name}_channels.png"
-        fig.savefig(p, dpi=120)
-        saved.append(p)
-        if not show:
-            plt.close(fig)
+        fig.suptitle(f"{name}: raw (grey) and processed (blue; red = bad)" + (f", zoom {window[0]:g} to {window[1]:g}" if zoomed else ""), fontsize=10)
+        finish(fig, f"{name}_channels{'_zoom' if zoomed else ''}.png")
+
+    def slices(window):
+        """The processed signal against channel at several times of the window: how it varies across the array."""
+        inside = np.flatnonzero((time >= window[0]) & (time <= window[1]))
+        count = max(min(int(settings.get("zoom_slices", 6)), inside.size), 1)
+        chosen = inside[np.unique(np.linspace(0, inside.size - 1, count).round().astype(int))]
+        x = np.arange(1, len(channels) + 1)
+        good = np.array([ch not in bad for ch in channels])
+        fig, ax = plt.subplots(figsize=(max(8.0, 0.32 * len(channels) + 3.0), 5))
+        colors = plt.cm.viridis(np.linspace(0.0, 0.9, chosen.size))
+        for color, k in zip(colors, chosen, strict=True):  # the good channels, joined across the bad ones
+            if errors is not None:
+                ax.errorbar(x[good], proc[good, k], yerr=errors[good, k], color=color, marker="o", ms=3.5, lw=1.0, capsize=2, label=f"t = {time[k]:g}")
+            else:
+                ax.plot(x[good], proc[good, k], color=color, marker="o", ms=3.5, lw=1.0, label=f"t = {time[k]:g}")
+        for xi in x[~good]:
+            ax.axvspan(xi - 0.5, xi + 0.5, color="C3", alpha=0.12, lw=0)
+        ax.axhline(0.0, color="0.6", lw=0.6)
+        ax.set_xticks(x)
+        ax.set_xticklabels(channels, rotation=90, fontsize=6)
+        ax.set_xlim(0.5, len(channels) + 0.5)
+        ax.set_xlabel("channel" + ("  (shaded: bad)" if (~good).any() else ""))
+        ax.set_ylabel("signal (processed)")
+        ax.set_title(f"{name}: signal across the channels at {chosen.size} times from {window[0]:g} to {window[1]:g}")
+        ax.legend(fontsize=7, ncol=2)
+        finish(fig, f"{name}_slices.png")
+
+    if settings.get("overview", True):
+        overview(tw, zoomed=False)
+        if zoom:
+            overview(zoom, zoomed=True)
+    if settings.get("per_channel", True):
+        channel_grid(tw, zoomed=False)
+        if zoom:
+            channel_grid(zoom, zoomed=True)
+    if zoom:
+        slices(zoom)
     if show:
         plt.show()
     return saved
@@ -520,7 +609,8 @@ def process_file(entry: dict, cfg: dict, base: Path, show: bool, dry_run: bool, 
                               axis=1, mode="nearest")
     errors = np.sqrt((noise[:, None] * float(settings["scale"])) ** 2 + resid2)
 
-    bad = detect_bad(time, sig, noise, channels, settings["bad_channels"], spike_mask, unfiltered)
+    labels: dict = {}
+    bad = detect_bad(time, sig, noise, channels, settings["bad_channels"], spike_mask, unfiltered, labels=labels)
     action = settings["bad_channels"].get("action", "zero")
     out_sig = sig.copy()
     for ch in bad:
@@ -547,7 +637,7 @@ def process_file(entry: dict, cfg: dict, base: Path, show: bool, dry_run: bool, 
     figures = []
     if plots and settings["plots"].get("save", True):
         figures = plot_file(out_dir / "plots", name, time_raw, raw, time, sig, channels, bad, settings["offset"].get("window"), settings["plots"], show,
-                            errors=errors)
+                            errors=errors, labels=labels)
         for p in figures:
             say(f"  plot {p}")
     return {"camera": name, "input": str(src), "output": str(dst), "bad_channels": bad, "noise": processing["noise"],
@@ -560,10 +650,17 @@ def main(argv=None) -> int:
     ap.add_argument("--show", action="store_true", help="display the plots")
     ap.add_argument("--dry-run", action="store_true", help="process and report, but write nothing")
     ap.add_argument("--no-plots", action="store_true")
+    ap.add_argument("--zoom", nargs=2, type=float, metavar=("T0", "T1"), help="also plot this time window alone, and the signal against channel "
+                    "at several times of it (plots.zoom in the config, for every file)")
     args = ap.parse_args(argv)
     say = lambda text: print(text, flush=True)  # noqa: E731
 
     cfg, base = load_config(args.config)
+    if args.zoom:  # for every file, over what the config says (a file's own plots.zoom included)
+        cfg["plots"] = {**(cfg.get("plots") or {}), "zoom": list(args.zoom)}
+        for entry in cfg["files"]:
+            if isinstance(entry.get("plots"), dict):
+                entry["plots"].pop("zoom", None)
     results = [process_file(entry, cfg, base, args.show, args.dry_run, not args.no_plots, say) for entry in cfg["files"]]
 
     # --- The report, with a run-config block ready to paste

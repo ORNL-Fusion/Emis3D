@@ -199,3 +199,58 @@ def test_common_mode_removal(tmp_path):
     quiet = time < 50.4
     assert np.std(cleaned[0, quiet]) < 0.8 * np.std((d - off[:, None])[0, quiet])        # the pickup is mostly gone
     assert np.corrcoef(removed[0, quiet], pickup[quiet])[0, 1] > 0.7
+
+
+def test_bad_channel_titles_are_the_setting_and_the_amount(tmp_path, monkeypatch):
+    write_synthetic(tmp_path)
+    cfg = {"files": [{"input": "CAM.h5", "camera": "CAM"}], "offset": {"window": [49.9, 50.8]}, "bad_channels": {"manual": ["CAM_11"]}}
+    (tmp_path / "p.yaml").write_text(yaml.safe_dump(cfg))
+    seen = {}
+    monkeypatch.setattr(pbd, "plot_file", lambda *args, labels=None, **kwargs: seen.update(labels=labels, bad=args[7]) or [])
+    assert pbd.main([str(tmp_path / "p.yaml"), "--dry-run"]) == 0
+    labels = seen["labels"]
+    assert set(labels) == set(seen["bad"]) == {"CAM_03", "CAM_06", "CAM_08", "CAM_10", "CAM_11"}
+    assert labels["CAM_03"] == ["zero_fraction 1"] and labels["CAM_11"] == ["manual"]      # the config's own names
+    for channel, setting in (("CAM_06", "flat_fraction"), ("CAM_08", "spiky_fraction"), ("CAM_10", "saturated_fraction")):
+        (label,) = labels[channel]
+        name, amount = label.split()
+        limit = pbd.DEFAULTS["bad_channels"][setting]
+        assert name == setting and (float(amount) < limit if setting == "flat_fraction" else float(amount) >= limit)   # the value that failed it
+    assert seen["bad"]["CAM_06"][0].startswith("flat: std")                                 # the report keeps the full reasons
+
+    assert pbd.bad_title(["zero_fraction 1"]) == "bad: zero_fraction 1"
+    assert pbd.bad_title(["manual"]) == "bad: manual" and pbd.bad_title([]) == "bad"
+    long = pbd.bad_title(["negative_fraction 0.35", "spiky_fraction 0.079", "saturated_fraction 0.028"])
+    assert len(long) <= pbd.TITLE_WIDTH and long.startswith("bad: negative_fraction 0.35; spiky") and long.endswith("\u2026")
+
+
+def test_zoom_adds_zoomed_plots_and_the_signal_against_channel(tmp_path):
+    write_synthetic(tmp_path)
+    plots = tmp_path / "processed" / "plots"
+    zoomed = ["CAM_overview_zoom.png", "CAM_channels_zoom.png", "CAM_slices.png"]
+    (tmp_path / "p.yaml").write_text(yaml.safe_dump({"files": [{"input": "CAM.h5", "camera": "CAM"}], "offset": {"window": [49.9, 50.8]}}))
+    assert pbd.main([str(tmp_path / "p.yaml"), "--dry-run"]) == 0
+    assert not any((plots / name).exists() for name in zoomed)                              # no zoom asked for: the two plots as before
+    assert pbd.main([str(tmp_path / "p.yaml"), "--dry-run", "--zoom", "50.9", "51.0"]) == 0
+    assert all((plots / name).is_file() for name in [*zoomed, "CAM_overview.png", "CAM_channels.png"])
+
+    # --- from the config, for one file; and a window with no data in it is an error, not an empty plot
+    for name in zoomed:
+        (plots / name).unlink()
+    cfg = {"files": [{"input": "CAM.h5", "camera": "CAM", "plots": {"zoom": [50.9, 51.0], "zoom_slices": 3}}]}
+    (tmp_path / "q.yaml").write_text(yaml.safe_dump(cfg))
+    assert pbd.main([str(tmp_path / "q.yaml"), "--dry-run"]) == 0
+    assert all((plots / name).is_file() for name in zoomed)
+    with pytest.raises(ValueError, match="holds no sample of CAM"):
+        pbd.main([str(tmp_path / "q.yaml"), "--dry-run", "--zoom", "60", "61"])            # --zoom wins over the file's own
+
+
+def test_zoomed_axes_are_scaled_to_the_window():
+    t = np.linspace(0.0, 10.0, 101)
+    y = np.where(t < 5, 1.0, 100.0)
+    low, high = pbd.limits_within((0.0, 4.0), [(t, y)])
+    assert -1.0 < low <= 1.0 <= high < 2.0                                                  # not the 100 outside the window
+    low, high = pbd.limits_within((0.0, 10.0), [(t, y), (t, -y)])
+    assert low < -100.0 and high > 100.0                                                    # everything drawn counts
+    assert pbd.limits_within((20.0, 30.0), [(t, y)]) is None
+    assert pbd.limits_within((0.0, 4.0), [(t, np.full(t.size, np.nan))]) is None

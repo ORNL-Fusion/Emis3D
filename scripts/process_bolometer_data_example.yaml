@@ -73,3 +73,6 @@ plots:
   per_channel: true  # A grid: raw (grey) and processed (blue, red if bad) per channel
   columns: 6  # Columns of the grid
   time_window: null  # [t0, t1] shown in the plots (null: everything)
+  zoom: null  # [t0, t1]: also draw every plot over this window alone (..._zoom.png, each axis scaled to what is in
+  #   it), and the signal against channel at several times of it (..._slices.png). Also: --zoom T0 T1
+  zoom_slices: 6  # Times of the zoom window drawn in the signal-against-channel plot
