@@ -82,9 +82,16 @@ def _parametric(best: dict) -> dict | None:
     return out
 
 
-def time_summary(emis, evalTime: float) -> dict:
-    """One time's results as plain values (see the module's description). Parts a run does not have are left out."""
-    best = emis.bestFits[evalTime]
+def time_summary(emis, evalTime: float, best: dict | None = None) -> dict:
+    """
+    One time's results as plain values (see the module's description). Parts
+    a run does not have are left out. best: one of the time's kept fits in
+    place of the best (keep_best in the run config); the best fit's summary
+    lists them under next_best, in their order, each in this same form with
+    its rank and delta_aic (its AIC less the best fit's).
+    """
+    nested = best is not None
+    best = emis.bestFits[evalTime] if best is None else best
     fit_data = getattr(emis, "fitData", {}).get(evalTime, {})
     out: dict = {"time": evalTime}
 
@@ -131,6 +138,11 @@ def time_summary(emis, evalTime: float) -> dict:
     parametric = _parametric(best)
     if parametric is not None:
         out["parametric"] = parametric
+    if "rank" in best:
+        out["rank"] = best["rank"]
+        out["delta_aic"] = best.get("delta_aic")
+    if not nested and "next_best" in best:
+        out["next_best"] = [time_summary(emis, evalTime, best=entry) for entry in best["next_best"]]
     return out
 
 

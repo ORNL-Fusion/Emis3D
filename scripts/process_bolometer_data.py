@@ -12,7 +12,8 @@ channels x time, channelOrder), and for each one:
   5. scales                                       (scale)
   6. detects bad channels                         (bad_channels: manual, zero, nan, flat, negative,
                                                    spiky, saturated, and svd: inconsistent with the
-                                                   time structure the other channels share)
+                                                   time structure the other channels share; channels
+                                                   listed under good are kept whatever the criteria say)
      and optionally removes common-mode pickup    (common_mode)
   6b. estimates per-channel errors                (errors: noise plus the filtering residual, saved as
                                                    DATA_CALIBRATED_ERROR; a run uses them with
@@ -29,6 +30,12 @@ Everything is set in a YAML config (see process_bolometer_data_example.yaml
 beside this script); paths in it are relative to the config file. Nothing
 here depends on the emis3d package, so it runs anywhere with numpy, scipy,
 h5py, yaml and matplotlib.
+
+With several cameras, the lists of channel names (bad_channels.manual,
+bad_channels.good, invert_channels) at the top of the config cover all the
+files: each file takes the names it has. A name that is in none of the files
+stops the script before anything is processed. A list in a file's own entry
+is added to those, and its names must be in that file.
 
 This is the machine-independent counterpart of the DIII-D saver
 (tools/DIII-D/sxrSavers/grabSXRData.py), which fetches SXR data from MDSplus
@@ -65,6 +72,7 @@ DEFAULTS = {
     "resample": None,  # {"dt": seconds}: interpolate onto a uniform time base (needed for lowpass)
     "bad_channels": {
         "manual": [],
+        "good": [],  # channels known to be good: never marked bad by the criteria below (the plots note what they would have failed)
         "zero_fraction": 0.99,  # bad if this fraction of samples is exactly zero
         "nan_fraction": 0.05,  # bad if this fraction is not finite
         "flat_fraction": 0.01,  # bad if its std is below this fraction of the median channel std
@@ -107,6 +115,68 @@ def load_config(path) -> tuple[dict, Path]:
     if unknown:
         raise ValueError(f"{path}: unknown setting(s) {unknown}; known: {sorted(known)}")
     return cfg, path.parent
+
+
+# The settings that are lists of channel names. Written at the top of the config they cover every file, each
+# file taking the names it has (the channels of one camera are not in another camera's file); written in a
+# file's entry they are added to those, and must be in that file.
+CHANNEL_LISTS = (("bad_channels", "manual"), ("bad_channels", "good"), ("invert_channels",))
+
+
+def listed(settings: dict, key: tuple) -> list:
+    """The channel names a config (or a file's entry) gives for one of CHANNEL_LISTS."""
+    for part in key:
+        settings = settings.get(part) if isinstance(settings, dict) else None
+    if settings is None:
+        return []
+    if isinstance(settings, str) or not isinstance(settings, (list, tuple)):
+        raise ValueError(f"{'.'.join(key)} must be a list of channel names, e.g. [KB5H_12]; got {settings!r}")
+    return [str(ch) for ch in settings]
+
+
+def source_path(entry: dict, cfg: dict, base: Path) -> Path:
+    return Path(entry["input"]) if Path(entry["input"]).is_absolute() else base / cfg.get("input_dir", ".") / entry["input"]
+
+
+def read_channels(path) -> list:
+    """The channel names of a measurement file, without its data."""
+    with h5py.File(path, "r") as f:
+        if "channelOrder" not in f:
+            raise ValueError(f"{path}: no dataset 'channelOrder' (Emis3D format needs TIME, DATA_CALIBRATED, channelOrder)")
+        return [c.decode("utf-8") if isinstance(c, bytes) else str(c) for c in f["channelOrder"][()]]
+
+
+def check_channel_lists(cfg: dict, base: Path) -> None:
+    """
+    Before anything is processed: every channel named at the top of the
+    config is in at least one of the files, and every channel named in a
+    file's entry is in that file. A name that matches nothing is a typo, and
+    it would otherwise pass unnoticed now that a file skips the names of the
+    other cameras.
+    """
+    found = {}
+    for entry in cfg["files"]:
+        src = source_path(entry, cfg, base)
+        found[entry.get("camera", src.stem)] = (read_channels(src), entry)
+    having = "; ".join(f"{name}: {chans[0]} ... {chans[-1]}" if chans else f"{name}: no channels" for name, (chans, _) in found.items())
+    for key in CHANNEL_LISTS:
+        for ch in listed(cfg, key):
+            if not any(ch in chans for chans, _ in found.values()):
+                raise ValueError(f"{'.'.join(key)} names {ch!r}, which is in none of the files ({having})")
+        for name, (chans, entry) in found.items():
+            for ch in listed(entry, key):
+                if ch not in chans:
+                    raise ValueError(f"{name}: {'.'.join(key)} in this file's entry names {ch!r}, which is not in the file ({', '.join(chans[:3])}...)")
+    for name, (chans, entry) in found.items():
+        lists = channel_lists_for(entry, cfg, chans)
+        both = sorted(set(lists[("bad_channels", "good")]) & set(lists[("bad_channels", "manual")]))
+        if both:
+            raise ValueError(f"{name}: {both} in both bad_channels.good and bad_channels.manual: a channel cannot be declared good and bad")
+
+
+def channel_lists_for(entry: dict, cfg: dict, channels: list) -> dict:
+    """{key: names} of CHANNEL_LISTS for one file: the config's names this file has, then the names of its own entry."""
+    return {key: list(dict.fromkeys([ch for ch in listed(cfg, key) if ch in channels] + listed(entry, key))) for key in CHANNEL_LISTS}
 
 
 def read_measurement(path) -> dict:
@@ -358,7 +428,7 @@ def remove_common_mode(time, sig, window, components: int) -> tuple[np.ndarray, 
     return sig - removed, removed
 
 
-def detect_bad(time, sig, noise, channels, settings, spike_mask, unfiltered=None, labels: dict | None = None) -> dict:
+def detect_bad(time, sig, noise, channels, settings, spike_mask, unfiltered=None, labels: dict | None = None, kept: dict | None = None) -> dict:
     """
     {channel: [reasons]} for the channels that fail any criterion. Zeros and
     saturation are judged on the unfiltered signal (smoothing rounds a
@@ -368,6 +438,11 @@ def detect_bad(time, sig, noise, channels, settings, spike_mask, unfiltered=None
     reasons, {channel: ["<setting> <amount>", ...]}: the bad_channels setting
     that failed, as it is named in the config, and the channel's value of
     what that setting limits (negative_fraction 0.35 against a limit of 0.2).
+
+    Channels listed in settings["good"] are never bad: the user has declared
+    them good. kept, if a dict is given, is filled with one entry for each of
+    them, {channel: {"reasons": [...], "labels": [...]}}, holding what it
+    would have failed (empty lists when it passes everything).
     """
     bad: dict = {}
     exact = sig if unfiltered is None else unfiltered
@@ -378,6 +453,12 @@ def detect_bad(time, sig, noise, channels, settings, spike_mask, unfiltered=None
             labels.setdefault(channels[i], []).append(setting if amount is None else f"{setting} {amount:.2g}")
 
     n = sig.shape[1]
+    good = list(settings.get("good") or [])
+    for ch in good:
+        if ch not in channels:
+            raise ValueError(f"bad_channels.good names {ch!r}, which is not in the file ({channels[:3]}...)")
+        if ch in (settings.get("manual") or []):
+            raise ValueError(f"{ch!r} is in both bad_channels.good and bad_channels.manual: it cannot be declared good and bad")
     for ch in settings.get("manual") or []:
         if ch not in channels:
             raise ValueError(f"bad_channels.manual names {ch!r}, which is not in the file ({channels[:3]}...)")
@@ -415,6 +496,11 @@ def detect_bad(time, sig, noise, channels, settings, spike_mask, unfiltered=None
                 ratio = resid[i] / max(noise[i], 1e-300) if noise[i] > 0 else 0.0
                 if ratio > float(svd.get("residual_factor", 4.0)):
                     flag(i, f"inconsistent with the other channels: SVD residual {ratio:.1f} x its noise", "svd residual_factor", ratio)
+    for ch in good:  # declared good: taken out of the bad ones, with a note of what it would have failed
+        reasons = bad.pop(ch, [])
+        short = labels.pop(ch, []) if labels is not None else []
+        if kept is not None:
+            kept[ch] = {"reasons": reasons, "labels": short}
     return bad
 
 
@@ -426,6 +512,12 @@ def detect_bad(time, sig, noise, channels, settings, spike_mask, unfiltered=None
 def bad_title(labels: list, width: int = TITLE_WIDTH) -> str:
     """A bad channel's second title line: 'bad: <setting> <amount>; ...', cut to the panel's width."""
     text = "bad: " + "; ".join(labels) if labels else "bad"
+    return text if len(text) <= width else text[: width - 1].rstrip("; ") + "\u2026"
+
+
+def good_title(labels: list, width: int = TITLE_WIDTH) -> str:
+    """The second title line of a channel the user declared good, with what it would have failed, cut to the panel's width."""
+    text = "good (config)" + ("; fails " + "; ".join(labels) if labels else "")
     return text if len(text) <= width else text[: width - 1].rstrip("; ") + "\u2026"
 
 
@@ -443,10 +535,12 @@ def limits_within(window, pairs, pad: float = 0.06):
     return low - margin, high + margin
 
 
-def plot_file(out_dir, name, time_raw, raw, time, proc, channels, bad, offset_window, settings, show, errors=None, labels=None):
+def plot_file(out_dir, name, time_raw, raw, time, proc, channels, bad, offset_window, settings, show, errors=None, labels=None, kept=None):
     """
     The plots of one file. labels: the short reasons of the bad channels
     (detect_bad), for the titles; without them the full reasons are cut short.
+    kept: the channels the user declared good (detect_bad), noted in their
+    titles in green with what they would have failed.
     With settings["zoom"] = [t0, t1] every plot is drawn a second time over
     that window alone (<name>_overview_zoom.png, <name>_channels_zoom.png),
     with the y axes scaled to what the window holds, and the processed signal
@@ -467,7 +561,16 @@ def plot_file(out_dir, name, time_raw, raw, time, proc, channels, bad, offset_wi
         if not np.any((time >= zoom[0]) & (time <= zoom[1])):
             raise ValueError(f"plots.zoom {list(zoom)} holds no sample of {name}: its processed data run from {time[0]:g} to {time[-1]:g}")
     labels = labels if labels is not None else bad
+    kept = kept or {}
     saved = []
+
+    def title(ax, ch):
+        if ch in bad:
+            ax.set_title(f"{ch}\n{bad_title(labels.get(ch, []))}", fontsize=7, color="C3")
+        elif ch in kept:
+            ax.set_title(f"{ch}\n{good_title(kept[ch]['labels'])}", fontsize=7, color="C2")
+        else:
+            ax.set_title(ch, fontsize=7, color="k")
 
     def finish(fig, file_name):
         fig.tight_layout()
@@ -480,7 +583,7 @@ def plot_file(out_dir, name, time_raw, raw, time, proc, channels, bad, offset_wi
         fig, ax = plt.subplots(figsize=(11, 5))
         for i, ch in enumerate(channels):
             style = {"color": "0.6", "ls": "--", "lw": 0.8} if ch in bad else {"lw": 0.9}
-            ax.plot(time, proc[i], label=f"{ch}{' (bad)' if ch in bad else ''}", **style)
+            ax.plot(time, proc[i], label=f"{ch}{' (bad)' if ch in bad else ' (declared good)' if ch in kept else ''}", **style)
         if offset_window:
             ax.axvspan(*offset_window, color="0.9", label="offset window")
         if window:
@@ -507,7 +610,7 @@ def plot_file(out_dir, name, time_raw, raw, time, proc, channels, bad, offset_wi
             ax.plot(time, proc[i], color="C3" if ch in bad else "C0", lw=0.9, label="processed")
             if offset_window:
                 ax.axvspan(*offset_window, color="0.92")
-            ax.set_title(f"{ch}" + (f"\n{bad_title(labels.get(ch, []))}" if ch in bad else ""), fontsize=7, color="C3" if ch in bad else "k")
+            title(ax, ch)
             ax.tick_params(labelsize=6)
             if window:
                 ax.set_xlim(window)
@@ -518,7 +621,8 @@ def plot_file(out_dir, name, time_raw, raw, time, proc, channels, bad, offset_wi
         for j in range(len(channels), rows * cols):
             axes[j // cols][j % cols].axis("off")
         axes[0][0].legend(fontsize=6)
-        fig.suptitle(f"{name}: raw (grey) and processed (blue; red = bad)" + (f", zoom {window[0]:g} to {window[1]:g}" if zoomed else ""), fontsize=10)
+        fig.suptitle(f"{name}: raw (grey) and processed (blue; red = bad" + ("; green title = declared good" if kept else "") + ")"
+                     + (f", zoom {window[0]:g} to {window[1]:g}" if zoomed else ""), fontsize=10)
         finish(fig, f"{name}_channels{'_zoom' if zoomed else ''}.png")
 
     def slices(window):
@@ -568,15 +672,19 @@ def plot_file(out_dir, name, time_raw, raw, time, proc, channels, bad, offset_wi
 def process_file(entry: dict, cfg: dict, base: Path, show: bool, dry_run: bool, plots: bool, say) -> dict:
     settings = deep_merge(DEFAULTS, {k: v for k, v in cfg.items() if k in DEFAULTS})
     settings = deep_merge(settings, {k: v for k, v in entry.items() if k in DEFAULTS})  # per-file overrides
-    in_dir = base / cfg.get("input_dir", ".")
     out_dir = base / cfg.get("output_dir", "processed")
-    src = (in_dir / entry["input"]) if not Path(entry["input"]).is_absolute() else Path(entry["input"])
+    src = source_path(entry, cfg, base)
     dst = out_dir / entry.get("output", f"{src.stem}_PROCESSED{src.suffix}")
     name = entry.get("camera", src.stem)
     say(f"{name}: {src}")
 
     data = read_measurement(src)
     channels = data["channelOrder"]
+    for key, names in channel_lists_for(entry, cfg, channels).items():  # the lists of channel names, for this file's channels
+        if len(key) == 1:
+            settings[key[0]] = names
+        else:
+            settings[key[0]] = {**settings[key[0]], key[1]: names}
     time_raw, raw = data["TIME"].copy(), data["DATA_CALIBRATED"].copy()
 
     # offsets and noise come from the quiet window of the full trace (it usually lies before the kept interval)
@@ -585,7 +693,7 @@ def process_file(entry: dict, cfg: dict, base: Path, show: bool, dry_run: bool, 
     time, sig = crop(time_raw, raw - offsets[:, None], settings["time_window"])
     for ch in settings.get("invert_channels") or []:
         if ch not in channels:
-            raise ValueError(f"invert_channels names {ch!r}, which is not in the file")
+            raise ValueError(f"{name}: invert_channels names {ch!r}, which is not in the file")
         sig[channels.index(ch)] *= -1.0
     if settings.get("resample"):
         time, sig = resample(time, sig, float(settings["resample"]["dt"]))
@@ -610,7 +718,8 @@ def process_file(entry: dict, cfg: dict, base: Path, show: bool, dry_run: bool, 
     errors = np.sqrt((noise[:, None] * float(settings["scale"])) ** 2 + resid2)
 
     labels: dict = {}
-    bad = detect_bad(time, sig, noise, channels, settings["bad_channels"], spike_mask, unfiltered, labels=labels)
+    kept: dict = {}
+    bad = detect_bad(time, sig, noise, channels, settings["bad_channels"], spike_mask, unfiltered, labels=labels, kept=kept)
     action = settings["bad_channels"].get("action", "zero")
     out_sig = sig.copy()
     for ch in bad:
@@ -621,12 +730,15 @@ def process_file(entry: dict, cfg: dict, base: Path, show: bool, dry_run: bool, 
             out_sig[i] = np.nan
     for ch, reasons in bad.items():
         say(f"  bad {ch}: {'; '.join(reasons)}")
+    for ch, note in kept.items():
+        say(f"  good {ch}: listed in bad_channels.good" + (f"; it would have failed: {'; '.join(note['reasons'])}" if note["reasons"] else ""))
     say(f"  {len(channels)} channels, {len(bad)} bad; offsets {np.min(offsets):.3g}..{np.max(offsets):.3g}; "
         f"noise median {np.nanmedian(noise):.3g}; {time.size} samples {time[0]:g}..{time[-1]:g}")
 
     processing = {"source": str(src), "processed": dt.datetime.now().isoformat(timespec="seconds"), "settings": settings,
                   "offsets": dict(zip(channels, [float(o) for o in offsets], strict=True)),
-                  "noise": dict(zip(channels, [float(v) for v in noise], strict=True)), "bad_channels": bad}
+                  "noise": dict(zip(channels, [float(v) for v in noise], strict=True)), "bad_channels": bad,
+                  "declared_good": {ch: note["reasons"] for ch, note in kept.items()}}
     if not dry_run:
         out = dict(data)
         out["TIME"], out["DATA_CALIBRATED"] = time, out_sig
@@ -637,10 +749,10 @@ def process_file(entry: dict, cfg: dict, base: Path, show: bool, dry_run: bool, 
     figures = []
     if plots and settings["plots"].get("save", True):
         figures = plot_file(out_dir / "plots", name, time_raw, raw, time, sig, channels, bad, settings["offset"].get("window"), settings["plots"], show,
-                            errors=errors, labels=labels)
+                            errors=errors, labels=labels, kept=kept)
         for p in figures:
             say(f"  plot {p}")
-    return {"camera": name, "input": str(src), "output": str(dst), "bad_channels": bad, "noise": processing["noise"],
+    return {"camera": name, "input": str(src), "output": str(dst), "bad_channels": bad, "declared_good": processing["declared_good"], "noise": processing["noise"],
             "offsets": processing["offsets"], "n_samples": int(time.size), "figures": [str(p) for p in figures]}
 
 
@@ -661,6 +773,7 @@ def main(argv=None) -> int:
         for entry in cfg["files"]:
             if isinstance(entry.get("plots"), dict):
                 entry["plots"].pop("zoom", None)
+    check_channel_lists(cfg, base)
     results = [process_file(entry, cfg, base, args.show, args.dry_run, not args.no_plots, say) for entry in cfg["files"]]
 
     # --- The report, with a run-config block ready to paste

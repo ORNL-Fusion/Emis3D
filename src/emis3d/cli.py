@@ -15,7 +15,7 @@ The ``emis3d`` command.
     emis3d build-mapping MACHINE --matrix M --equilibrium G --injection DEG
                                            build the field-line mapping for the helical model (cached)
     emis3d check RUN                       find problems in a run config and its files
-    emis3d run RUN [--times T ...] [--workers N] [--no-plots]
+    emis3d run RUN [--times T ...] [--workers N] [--no-plots] [--best N]
                                            fit every evaluation time, save figures and results
 """
 
@@ -224,7 +224,7 @@ def cmd_run(args) -> int:
     from emis3d.pipeline import run
 
     times = parse_times(args.times) if args.times else None
-    e = run(args.config, workspace=args.workspace, workers=args.workers, times=times, plots=not args.no_plots)
+    e = run(args.config, workspace=args.workspace, workers=args.workers, times=times, plots=not args.no_plots, keep_best=args.best)
     for t in sorted(e.bestFits):
         best = e.bestFits[t]
         rad = best.get("radiation_distribution", {})
@@ -241,6 +241,10 @@ def cmd_run(args) -> int:
             print("  " + comparison_table(best["parametric_models"]).replace("\n", "\n  "))
         elif best.get("at_bounds"):
             print("  ! at bounds: " + "; ".join(best["at_bounds"]))
+        if best.get("next_best"):
+            print(f"  the {len(best['next_best']) + 1} best fits are kept: a figure each, and one comparing them (images/*_compared.png)")
+            if not best.get("parametric_models"):  # the models of a parametric fit are listed above, in the same order
+                print("  " + e.ranking_table(t).replace("\n", "\n  "))
     print(f"Results in {e._results_dir()}")
     return 0
 
@@ -322,6 +326,8 @@ def main(argv=None) -> int:
     pn.add_argument("--workers", type=int, help="processes fitting at once: the radDists of a time (solver: library), "
                     "or whole times (solver: parametric). Default: numProcessorsFitting")
     pn.add_argument("--no-plots", action="store_true", help="skip the figures")
+    pn.add_argument("--best", type=int, metavar="N", help="keep the N best fits of each time, not only the best: saved with it, a figure for "
+                    "each and one comparing them (to see which structures fit a time: --times T --best 10). Default: the run config's keep_best")
     pn.add_argument("--workspace")
     pn.set_defaults(func=cmd_run)
 

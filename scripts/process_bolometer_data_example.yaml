@@ -14,7 +14,7 @@ files:  # One entry per measurement file (Emis3D format: TIME, DATA_CALIBRATED, 
   - input: 95709_KB5H_CALIBRATED.h5
     output: 95709_KB5H_PROCESSED.h5
     camera: KB5H
-    # bad_channels: {manual: [KB5H_12]}  # Per-file override (merged with the settings below)
+    # bad_channels: {manual: [KB5H_12]}  # Per-file settings (over the ones below; its lists of channel names are added to them)
 
 time_window: null  # [t0, t1] in the file's time units: keep only this interval (null: all)
 
@@ -49,12 +49,17 @@ spikes:  # Isolated samples far from a running median (threshold x MAD)
 
 scale: 1.0  # Multiplies every channel (unit conversions)
 
+# Lists of channel names (invert_channels, bad_channels.manual, bad_channels.good) cover every file: the
+# channels of all the cameras go in one list, and each file takes the names it has. A name that is in none
+# of the files stops the script before anything is processed.
 invert_channels: []  # Channels whose sign is flipped (wired backwards), e.g. [KB5V_07]
 
 resample: null  # {dt: 1.0e-4}: interpolate onto a uniform time base (required by lowpass)
 
 bad_channels:  # A channel failing any criterion is reported; `action` says what happens to it
-  manual: []  # Channel names to mark bad regardless
+  manual: []  # Channel names to mark bad regardless, of any of the files, e.g. [KB5V_03, KB5H_12]
+  good: []  # Channel names known to be good: never marked bad by the criteria below. The plots note them
+  #   ("good (config)", with what they would have failed), and so do the printed output and the report
   zero_fraction: 0.99  # Bad if this fraction of samples is exactly zero
   nan_fraction: 0.05  # Bad if this fraction is not finite
   flat_fraction: 0.01  # Bad if its std is below this fraction of the median channel std

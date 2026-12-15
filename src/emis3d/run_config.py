@@ -72,6 +72,12 @@ class RunConfig:
     # Processes fitting at once (emis3d run, scripts/run_emis3D.py). solver: library: they share the radDists
     # of a time. solver: parametric: each fits a whole time, so this many times are fitted at once
     numProcessorsFitting: int = 1
+    # How many of the best fits of each time are kept (1: the best alone). The others, "next_best" in the
+    # results, are saved with the best and each has its own figure, with one figure comparing them all.
+    # To see which radiation structures fit a time: one time (tstart alone), keep_best: 10 and, with
+    # solver: parametric, every model and composite worth trying in parametric.models (each is one fit);
+    # with solver: library these are the best radDists. `emis3d run RUN --times T --best 10` does the same
+    keep_best: int = 1
 
     # --- Optional blocks
     paths: dict = field(default_factory=dict)  # override workspace locations for this run (see emis3d.workspace)
@@ -105,6 +111,8 @@ class RunConfig:
             raise ValueError(f"Unknown error_definition {self.error_definition!r}: {hint}")
         if self.fit_method not in FIT_METHODS:
             raise ValueError(f"Unknown fit_method: {self.fit_method!r}; choose from {FIT_METHODS}")
+        if isinstance(self.keep_best, bool) or not isinstance(self.keep_best, int) or self.keep_best < 1:
+            raise ValueError(f"keep_best must be a whole number >= 1 (how many of the best fits of each time are kept), got {self.keep_best!r}")
         if self.error_floor < 0 or self.error_relative < 0:
             raise ValueError("error_floor and error_relative must be >= 0")
         if self.error_floor_scope not in ("camera", "global"):

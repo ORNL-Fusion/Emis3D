@@ -74,9 +74,11 @@ BUG:
 """
 
 import os
+import contextlib
 import difflib
 import logging
 import pickle
+import re
 import shutil
 import time
 import warnings
@@ -226,8 +228,38 @@ class Emis3D:
         brings a fit made together with the other times).
         """
         t_start = time.time()
-        if self.config is not None and self.config.solver == "parametric":
-            (fitter or self._fit_parametric)(evalTime)
+        keep = self._keep_best()
+        parametric = self.config is not None and self.config.solver == "parametric"
+        next_best: list = []
+        try:
+            if parametric:
+                (fitter or self._fit_parametric)(evalTime)
+                if keep > 1:  # the other models, each through the pipeline as the best is; it ends with the best adopted again
+                    next_best = self._next_best_parametric(evalTime, keep)
+            t_start = self._evaluate(evalTime, t_start=t_start)
+            if keep > 1 and not parametric:
+                next_best = self._next_best_library(evalTime, keep)
+        finally:
+            getattr(self, "_parametric_adopted", {}).pop(evalTime, None)
+        if keep > 1:
+            self.bestFits[evalTime]["next_best"] = next_best
+            for row, entry in zip(self.ranking(evalTime), self.kept_fits(evalTime), strict=True):  # what each figure's title says of its fit
+                entry.update(rank=row["rank"], kept=len(next_best) + 1, delta_aic=row["delta_aic"])
+            logger.info("→ The %d best fits at t=%s, by AIC:\n%s", len(next_best) + 1, evalTime, self.ranking_table(evalTime))
+        logger.info(f"→ Post-processing done in {time.time() - t_start:.2f} seconds")
+
+        if cleanup:
+            self._cleanup_fits(evalTime=evalTime)
+
+    def _evaluate(self, evalTime: float, t_start: float | None = None, announce: bool = True) -> float:
+        """
+        The candidates of evalTime through the pipeline: prepared, fitted and
+        post-processed (best fit, profile, TPF, ranges), which leaves the
+        result in bestFits[evalTime]. announce: False for a fit that is not
+        the best (the others of keep_best), which is not reported as it.
+        Returns when the post-processing started, for the timing in the log.
+        """
+        t_start = time.time() if t_start is None else t_start
         # a composite's toroidal shapes are inside it: the pipeline uses a constant scale for it
         override = getattr(self, "_scale_override", {}).get(evalTime)
         saved = {k: self.info[k] for k in ("scale_def", "vary_peak_rad_location")}
@@ -237,20 +269,131 @@ class Emis3D:
         try:
             self._prepare_fits(evalTime=evalTime)
             self._minimize_radDists(evalTime=evalTime)
-            logger.info(f"→ Fitting done in {time.time() - t_start:.2f} seconds")
+            if announce:
+                logger.info(f"→ Fitting done in {time.time() - t_start:.2f} seconds")
 
             t_start = time.time()
-            self._post_process_fit_arrangement(evalTime=evalTime)
+            self._post_process_fit_arrangement(evalTime=evalTime, announce=announce)
             self._post_process_bolo_locations(evalTime=evalTime)
             self._post_process_calculations(evalTime=evalTime)
             self._post_process_uncertainty(evalTime=evalTime)  # needs the other candidates
             self._parametric_ranges(evalTime=evalTime)
         finally:
             self.info.update(saved)
-        logger.info(f"→ Post-processing done in {time.time() - t_start:.2f} seconds")
+        return t_start
 
-        if cleanup:
-            self._cleanup_fits(evalTime=evalTime)
+    # ------------------------------------------------------------------
+    # The best fits of a time, not only the best (keep_best)
+    # ------------------------------------------------------------------
+
+    def _keep_best(self) -> int:
+        """How many of the best fits of each time are kept (the run config's keep_best; 1: the best alone)."""
+        return max(1, int((self.info or {}).get("keep_best", 1) or 1))
+
+    def _next_best_parametric(self, evalTime: float, keep: int) -> list:
+        """
+        The fitted models after the best one at evalTime, best first, up to
+        keep - 1 of them: each is made the pipeline's candidate in turn
+        (_adopt_parametric) and evaluated as the best is (_evaluate), so it
+        has its own model signals, profile, TPF and ranges. Called between
+        the parametric fit and the best model's own evaluation; the best is
+        adopted again at the end, so that evaluation finds everything as the
+        fit left it. A model that cannot be evaluated is left out with a
+        warning: the best fit does not depend on it.
+        """
+        setup, results, winner = self._parametric_adopted[evalTime]
+        order = [winner] + [r.model for r in sorted(results, key=lambda r: r.aic) if r.model != winner]
+        entries = []
+        try:
+            for model in order[1:keep]:
+                rank = len(entries) + 2
+                logger.info("→ Fit %d of the %d kept at t=%s: %s", rank, min(keep, len(order)), evalTime, model)
+                try:
+                    self._adopt_parametric(evalTime, setup, results, winner=model, announce=False)
+                    self._evaluate(evalTime, announce=False)
+                except Exception as exc:  # noqa: BLE001 - one model's figure must not cost the run its best fit
+                    logger.warning("The %s model at t=%s is not among the fits kept: it could not be evaluated (%s: %s)", model, evalTime, type(exc).__name__, exc)
+                    continue
+                entry = self.bestFits.pop(evalTime)
+                entry["rank"] = rank
+                entries.append(entry)
+        finally:
+            getattr(self, "bestFits", {}).pop(evalTime, None)
+            self._adopt_parametric(evalTime, setup, results, winner=winner, announce=False)
+        return entries
+
+    def _next_best_library(self, evalTime: float, keep: int) -> list:
+        """
+        The radDists after the best one at evalTime, best first, up to
+        keep - 1 of them, each arranged as the best is (model signals by
+        camera, the radDist rebuilt, profile and TPF). Called after the best
+        fit's post-processing and before _cleanup_fits. They have no ranges:
+        the best fit's ranges already cover the radDists that fit nearly as
+        well.
+        """
+        fits_t = self.fits[evalTime]
+        scores = np.asarray(fits_t["scores"], dtype=float)
+        best = self.bestFits[evalTime]
+        order = [int(i) for i in np.argsort(scores, kind="stable") if np.isfinite(scores[i]) and "fit" in fits_t.get(int(i), {}) and int(i) != best["bestFitID"]]
+        entries = []
+        try:
+            for fit_id in order[: keep - 1]:
+                self._post_process_fit_arrangement(evalTime, fitID=fit_id, announce=False)
+                self._post_process_bolo_locations(evalTime)
+                self._post_process_calculations(evalTime)
+                entry = self.bestFits[evalTime]
+                entry["rank"] = len(entries) + 2
+                entries.append(entry)
+        finally:
+            self.bestFits[evalTime] = best
+        return entries
+
+    def kept_fits(self, evalTime: float) -> list:
+        """The fits kept at evalTime, best first: the best fit, then its next_best (keep_best in the run config)."""
+        best = self.bestFits[evalTime]
+        return [best, *best.get("next_best", [])]
+
+    @staticmethod
+    def _fit_label(entry: dict) -> str:
+        """What a kept fit is, in a few words: the parametric model, or the radDist's folder and file."""
+        if "parametric" in entry:
+            return str(entry["parametric"].model)
+        info = entry.get("radDistInfo", {})
+        path = info.get("radDistPath")
+        return Path(path).parent.name + "/" + Path(path).stem if path else str(info.get("distType", ""))
+
+    @staticmethod
+    def _fit_aic(entry: dict) -> float:
+        """The score a kept fit is ranked by: the parametric fit's AIC (every fitted parameter counted), or the radDist fit's."""
+        if "parametric" in entry:
+            return float(entry["parametric"].aic)
+        return Util_emis3D.fit_score(entry["fit"]) if "fit" in entry else float("nan")
+
+    def ranking(self, evalTime: float) -> list:
+        """One row per fit kept at evalTime, best first: {rank, label, chi2_per_n, aic, delta_aic, n_params, at_bounds}."""
+        kept = self.kept_fits(evalTime)
+        best_aic = self._fit_aic(kept[0])
+        rows = []
+        for k, entry in enumerate(kept, start=1):
+            if "parametric" in entry:
+                r = entry["parametric"]
+                chi2_per_n, n_params = r.chi2 / max(r.n_data, 1), int(r.n_params)
+            else:
+                fit = entry["fit"]
+                chi2_per_n, n_params = float(fit.chisqr) / max(int(fit.ndata), 1), int(fit.nvarys)
+            rows.append({"rank": k, "label": self._fit_label(entry), "chi2_per_n": float(chi2_per_n), "aic": self._fit_aic(entry),
+                         "delta_aic": self._fit_aic(entry) - best_aic, "n_params": n_params, "at_bounds": list(entry.get("at_bounds", []))})
+        return rows
+
+    def ranking_table(self, evalTime: float) -> str:
+        """The fits kept at evalTime as text, best first: chi2/N, AIC, its difference from the best, parameters fitted."""
+        rows = self.ranking(evalTime)
+        width = max([len(r["label"]) for r in rows] + [3])
+        lines = [f"{'#':>3s}  {'fit':{width}s} {'chi2/N':>7s} {'AIC':>9s} {'dAIC':>7s} {'k':>3s}"]
+        for r in rows:
+            lines.append(f"{r['rank']:3d}  {r['label']:{width}s} {r['chi2_per_n']:7.2f} {r['aic']:9.1f} {r['delta_aic']:7.1f} {r['n_params']:3d}"
+                         + ("  ! at bounds" if r["at_bounds"] else ""))
+        return "\n".join(lines)
 
     def _fit_parametric(self, evalTime: float) -> None:
         """
@@ -341,19 +484,24 @@ class Emis3D:
             fits[model] = fit
         return SimpleNamespace(cfg=cfg, names=names, matrices=matrices, fits=fits, templates=templates)
 
-    def _adopt_parametric(self, evalTime: float, setup, results: list, winner: str | None = None) -> None:
+    def _adopt_parametric(self, evalTime: float, setup, results: list, winner: str | None = None, announce: bool = True) -> None:
         """
         Make one fitted model the single candidate of the normal pipeline at
         evalTime: the one with the lowest AIC, or `winner` (emis3d.smooth
-        chooses one model for all its times). `results` holds every fitted
-        model's result (ParametricResult), `setup` the fit objects they came
-        from (_parametric_setup).
+        chooses one model for all its times; keep_best takes the others in
+        turn, with announce False so the comparison is logged once).
+        `results` holds every fitted model's result (ParametricResult),
+        `setup` the fit objects they came from (_parametric_setup).
         """
         from emis3d.parametric import CompositeFit, comparison_table
 
         cfg, matrices, templates, fits = setup.cfg, setup.matrices, setup.templates, setup.fits
         results = sorted(results, key=lambda r: r.aic)
         result = next(r for r in results if r.model == winner) if winner else results[0]
+        if announce:  # what keep_best needs to evaluate the other models (_next_best_parametric), until the time is finished
+            if not hasattr(self, "_parametric_adopted"):
+                self._parametric_adopted = {}
+            self._parametric_adopted[evalTime] = (setup, results, result.model)
         fits[result.model]._apply(result.values)  # its template at its own result, whatever was fitted after it
         template = templates[result.model]
         best_fit = fits[result.model]
@@ -373,7 +521,8 @@ class Emis3D:
         if not hasattr(self, "_scale_override"):
             self._scale_override = {}
         self._scale_override[evalTime] = "constant"
-        logger.info("→ Models at t=%s, best first:\n%s", evalTime, comparison_table(results))
+        if announce:
+            logger.info("→ Models at t=%s, best first:\n%s", evalTime, comparison_table(results))
         # The best model's template holds its fitted shape (each fit leaves its template at its result)
         if not hasattr(self, "parametric"):
             self.parametric = {}
@@ -1411,19 +1560,27 @@ class Emis3D:
 
         return radDist_
 
-    def _post_process_fit_arrangement(self, evalTime: float) -> None:
-        """Identify the best fit and reorganise synthetic data by bolometer."""
+    def _post_process_fit_arrangement(self, evalTime: float, fitID: int | None = None, announce: bool = True) -> None:
+        """
+        Identify the best fit and reorganise synthetic data by bolometer.
+
+        fitID: arrange this fit instead of the best one (keep_best: the
+        radDists after the best); it is left in bestFits[evalTime] in the
+        same form. announce: False for a fit that is not the best, which is
+        neither printed as the best fit nor warned about.
+        """
 
         # --- Find the best fit
         scores = np.asarray(self.fits[evalTime]["scores"], dtype=float)
         if not np.any(np.isfinite(scores)):
             raise RuntimeError(f"Every fit failed at t={evalTime}; see the warnings above for the errors")
-        bestFitID = int(np.argmin(scores))
+        bestFitID = int(np.argmin(scores)) if fitID is None else int(fitID)
 
         # --- Print the results of the best fit
-        print("\n-----------Best Fit-----------")
-        report_fit(self.fits[evalTime][bestFitID]["fit"])
-        print("------------------------------\n")
+        if announce:
+            print("\n-----------Best Fit-----------")
+            report_fit(self.fits[evalTime][bestFitID]["fit"])
+            print("------------------------------\n")
 
         # --- Store the best fit
         if not hasattr(self, "bestFits"):
@@ -1438,7 +1595,7 @@ class Emis3D:
         flags = at_bounds({n: fitted[n].value for n in fitted if fitted[n].vary},
                           {n: (fitted[n].min, fitted[n].max) for n in fitted if fitted[n].vary and np.isfinite(fitted[n].min) and np.isfinite(fitted[n].max)})
         self.bestFits[evalTime]["at_bounds"] = flags
-        for flag in flags:
+        for flag in flags if announce else []:
             logger.warning("Best fit at t=%s: %s (widen it in the run config's bounds, or consider other radDists)", evalTime, flag)
         if getattr(self, "parametric", {}).get(evalTime) is not None:
             self.bestFits[evalTime]["parametric"] = self.parametric[evalTime]
@@ -1781,11 +1938,121 @@ class Emis3D:
                 logger.info("No best fits yet: run _perform_fits() first")
                 return
             for t in sorted(self.bestFits):
-                self._plot_bestFit_one(t, save=save)
+                self._plot_time(t, save=save)
             return
-        self._plot_bestFit_one(evalTime, save=save)
+        self._plot_time(evalTime, save=save)
 
-    def _plot_bestFit_one(self, evalTime: float, save: bool = False) -> None:
+    def _plot_time(self, evalTime: float, save: bool = False) -> None:
+        """
+        The figures of one time: the best fit's and, with keep_best in the
+        run config, one of the same kind for each of the next best fits
+        (<shot>_<time>_fit02_<what it is>.png, ...) and one that sets them
+        all side by side (<shot>_<time>_compared.png).
+        """
+        drawn = bool(self.info) and hasattr(self, "bestFits")  # as _plot_bestFit_one: without them there is nothing to draw
+        others = (self.bestFits[evalTime].get("next_best") or []) if drawn else []
+        if not others:
+            self._plot_bestFit_one(evalTime, save=save)
+            return
+        tokamaks: dict = {}  # the machine is built once for the figures of this time
+        self._plot_bestFit_one(evalTime, save=save, tokamaks=tokamaks)
+        for entry in others:
+            with self._shown_as_best(evalTime, entry):
+                self._plot_bestFit_one(evalTime, save=save, tokamaks=tokamaks)
+        self._plot_kept_fits(evalTime, save=save, tokamaks=tokamaks)
+
+    @contextlib.contextmanager
+    def _shown_as_best(self, evalTime: float, entry: dict):
+        """One of the kept fits in the best fit's place while its figure is drawn: every panel reads bestFits[evalTime]."""
+        held = self.bestFits[evalTime]
+        self.bestFits[evalTime] = entry
+        try:
+            yield entry
+        finally:
+            self.bestFits[evalTime] = held
+
+    def _figure_tokamak(self, eqFileName, tokamaks: dict | None = None):
+        """The machine the figures are drawn over, with its cameras; one per equilibrium when a dict is given to keep them in."""
+        tok = (tokamaks or {}).get(eqFileName)
+        if tok is None:
+            tok = Tokamak(tokamakName=self.info["tokamakName"], mode="Build", reflections=False, eqFileName=eqFileName, loadBolometers=True)
+            if tokamaks is not None:
+                tokamaks[eqFileName] = tok
+        return tok
+
+    def _plot_cross_section_panel(self, f, ax, tok, evalTime: float, box: bool = True, colorbar: bool = True) -> None:
+        """
+        The radDist's cross-section at the injector (or at a rotated helical
+        model's source plane), with the SPI spray and, with box, the fitted
+        parameters.
+        """
+        best = self.bestFits[evalTime]
+        tok._plot_first_wall(ax)
+        inj = float(best["synthetic_dict"]["injectionLocation"])
+        where = "At the injector"
+        if best["radDist"].info.get("phi_source") is not None:  # a rotated helical source plane
+            inj = float(best["radDist"].info["phi_source"])
+            where = "At the source plane"
+        cf = best["radDist"].plotCrossSection(phi=np.deg2rad(inj), ax=ax)
+        if cf is not None and colorbar:
+            f.colorbar(cf, ax=ax, label="emissivity [arb.]", shrink=0.85)
+        model = best["parametric"].model if "parametric" in best else best["radDist"].info.get("distType", "")
+        ax.set_title(f"{where} ({inj:.1f}°): {model}", fontsize=10)
+        ax.set_xlabel("R [m]")
+        ax.set_ylabel("z [m]")
+        if box:  # the fitted parameters in a box inside the panel (a title this long ran into the figure's)
+            ax.text(0.02, 0.02, self._wrapped_description(evalTime), transform=ax.transAxes, fontsize=6.5, va="bottom", ha="left",
+                    family="monospace", bbox={"boxstyle": "round,pad=0.3", "fc": "white", "ec": "0.6", "alpha": 0.8}, zorder=10)
+        # the SPI spray, in the injector's poloidal plane
+        spi = getattr(self, "injector", None)
+        if spi is not None:
+            g = getattr(tok, "gfile", None)
+            R_ax, Z_ax = (float(g.rmagx), float(g.zmagx)) if g is not None else (float(np.mean(ax.get_xlim())), 0.0)
+            same_plane = abs(((inj - spi.phi_deg + 180.0) % 360.0) - 180.0) < 1.0
+            spi.plot(ax, R_ax, Z_ax, label=f"{spi.name}" + ("" if same_plane else f" (its plane, {spi.phi_deg:g}°)"))
+            ax.legend(loc="upper right", fontsize=7, framealpha=0.8)
+
+    def _plot_kept_fits(self, evalTime: float, save: bool = False, tokamaks: dict | None = None) -> None:
+        """
+        The fits kept at one time (keep_best) side by side, best on the left:
+        a column for each, with its cross-section at the injector, each
+        camera's signals with its model, and its toroidal profile. The
+        column's title gives its rank, what it is, chi2/N and how far its AIC
+        is from the best. For choosing which structures are worth fitting.
+        """
+        if not self.info or not hasattr(self, "bestFits"):
+            return
+        kept, rows = self.kept_fits(evalTime), self.ranking(evalTime)
+        cameras = self._plotted_cameras(evalTime)
+        n_rows = len(cameras) + 2
+        f = plt.figure(figsize=(max(4.2 * len(kept), 9.0), 3.9 * n_rows + 1.6))
+        gs = f.add_gridspec(n_rows, len(kept), height_ratios=[1.35] + [1.0] * (n_rows - 1), hspace=0.42, wspace=0.3)
+        for col, (entry, row) in enumerate(zip(kept, rows, strict=True)):
+            with self._shown_as_best(evalTime, entry):
+                tok = self._figure_tokamak(entry["radDistInfo"]["eqFileName"], tokamaks)
+                units_label = UNIT_LABELS.get(entry["radDist"].info["units"], "[arb]")
+                ax = f.add_subplot(gs[0, col])
+                self._plot_cross_section_panel(f, ax, tok, evalTime, box=False, colorbar=False)
+                where = ax.get_title().split(":")[0]
+                head = f"#{row['rank']}  {row['label']}\nχ²/N = {row['chi2_per_n']:.2f}   " + ("best" if col == 0 else f"ΔAIC = +{row['delta_aic']:.1f}")
+                ax.set_title(head + ("\nAT BOUNDS" if row["at_bounds"] else "") + f"\n{where.lower()}", fontsize=9,
+                             color="C3" if row["at_bounds"] else "k")
+                for jj, camera in enumerate(cameras, start=1):
+                    self._plot_signal_panel(f.add_subplot(gs[jj, col]), camera, evalTime, units_label, legend=(col == 0 and jj == 1))
+                self._plot_tpf_panel(f.add_subplot(gs[-1, col]), evalTime, tok=tok)
+        height = f.get_figheight()  # the margins in inches, whatever the number of cameras: the columns' titles have four lines
+        f.suptitle(f"{self.info['tokamakName']} {self.info['shot']}   t = {evalTime:g}   the {len(kept)} best fits, by AIC", fontsize=13, y=1.0 - 0.3 / height)
+        f.subplots_adjust(left=min(0.06, 0.25 / len(kept)), right=0.985, top=1.0 - 1.55 / height, bottom=0.5 / height)
+        if save:
+            if "shot" in self.info and "tokamakName" in self.info:
+                img_dir = self._results_dir() / "images"
+                os.makedirs(img_dir, exist_ok=True)
+                f.savefig(img_dir / f"{self.info['shot']}_{evalTime:.4f}_compared.png", dpi=100, format="png")
+            plt.close(f)
+        else:
+            plt.show()
+
+    def _plot_bestFit_one(self, evalTime: float, save: bool = False, tokamaks: dict | None = None) -> None:
         """
         Best-fit figure for one time. One column per camera (chords over the
         best radDist, signals with the fitted model, residuals), and a last
@@ -1801,13 +2068,7 @@ class Emis3D:
             return
 
         best = self.bestFits[evalTime]
-        tok = Tokamak(
-            tokamakName=self.info["tokamakName"],
-            mode="Build",
-            reflections=False,
-            eqFileName=best["radDistInfo"]["eqFileName"],
-            loadBolometers=True,
-        )
+        tok = self._figure_tokamak(best["radDistInfo"]["eqFileName"], tokamaks)
 
         bolometerGroups = self._plotted_cameras(evalTime)
         units_label = UNIT_LABELS.get(best["radDist"].info["units"], "[arb]")
@@ -1828,31 +2089,7 @@ class Emis3D:
             self._plot_signal_panel(ax_sig, boloGroupName, evalTime, units_label, legend=(jj == 0), resid_ax=ax_res)
 
         # --- The best radDist's cross-section at the injector, with a colorbar
-        ax = f.add_subplot(gs[0, -1])
-        tok._plot_first_wall(ax)
-        inj = float(best["synthetic_dict"]["injectionLocation"])
-        where = "At the injector"
-        if best["radDist"].info.get("phi_source") is not None:  # a rotated helical source plane
-            inj = float(best["radDist"].info["phi_source"])
-            where = "At the source plane"
-        cf = best["radDist"].plotCrossSection(phi=np.deg2rad(inj), ax=ax)
-        if cf is not None:
-            f.colorbar(cf, ax=ax, label="emissivity [arb.]", shrink=0.85)
-        model = best["parametric"].model if "parametric" in best else best["radDist"].info.get("distType", "")
-        ax.set_title(f"{where} ({inj:.1f}°): {model}", fontsize=10)
-        ax.set_xlabel("R [m]")
-        ax.set_ylabel("z [m]")
-        # the fitted parameters in a box inside the panel (a title this long ran into the figure's)
-        ax.text(0.02, 0.02, self._wrapped_description(evalTime), transform=ax.transAxes, fontsize=6.5, va="bottom", ha="left",
-                family="monospace", bbox={"boxstyle": "round,pad=0.3", "fc": "white", "ec": "0.6", "alpha": 0.8}, zorder=10)
-        # the SPI spray, in the injector's poloidal plane
-        spi = getattr(self, "injector", None)
-        if spi is not None:
-            g = getattr(tok, "gfile", None)
-            R_ax, Z_ax = (float(g.rmagx), float(g.zmagx)) if g is not None else (float(np.mean(ax.get_xlim())), 0.0)
-            same_plane = abs(((inj - spi.phi_deg + 180.0) % 360.0) - 180.0) < 1.0
-            spi.plot(ax, R_ax, Z_ax, label=f"{spi.name}" + ("" if same_plane else f" (its plane, {spi.phi_deg:g}°)"))
-            ax.legend(loc="upper right", fontsize=7, framealpha=0.8)
+        self._plot_cross_section_panel(f, f.add_subplot(gs[0, -1]), tok, evalTime)
 
         # --- Toroidal profile with its ranges, below it
         self._plot_tpf_panel(f.add_subplot(gs[1, -1]), evalTime, tok=tok)
@@ -1865,6 +2102,9 @@ class Emis3D:
         if save:
             if "shot" in self.info and "tokamakName" in self.info:
                 filename = f"{self.info['shot']}_{evalTime:.4f}.png"
+                if int(best.get("rank", 1)) > 1:  # one of the next best fits (keep_best): beside the best fit's figure, in their order
+                    what = re.sub(r"[^A-Za-z0-9_.-]+", "-", self._fit_label(best)).strip("-")[:80]
+                    filename = f"{self.info['shot']}_{evalTime:.4f}_fit{int(best['rank']):02d}_{what}.png"
                 img_dir = self._results_dir() / "images"
                 os.makedirs(img_dir, exist_ok=True)
                 out_path = img_dir / filename
@@ -1896,11 +2136,16 @@ class Emis3D:
         best = self.bestFits[evalTime]
         path = best.get("radDistInfo", {}).get("radDistPath")
         chosen = Path(path).parent.name + "/" + Path(path).stem if path else best.get("radDistInfo", {}).get("distType", "")
-        score = Util_emis3D.fit_score(best["fit"]) if "fit" in best else np.nan
+        score = self._fit_aic(best)  # what the fits are ranked by: a parametric model's own AIC, every fitted parameter counted
         if "parametric" in best:
             chosen = f"{best['parametric'].model} model (parametric, {len(best.get('parametric_models', []))} compared)"
+        which = "best radDist"
+        if int(best.get("rank", 1)) > 1:  # keep_best: one of the fits after the best
+            which = f"fit {best['rank']} of the {best.get('kept', '?')} kept (ΔAIC = +{float(best.get('delta_aic', np.nan)):.1f} from the best)"
+        elif int(best.get("kept", 1)) > 1:
+            which = f"best of the {best['kept']} fits kept"
         title = (
-            f"{self.info['tokamakName']} {self.info['shot']}   t = {evalTime:g}   best radDist: {chosen}\n"
+            f"{self.info['tokamakName']} {self.info['shot']}   t = {evalTime:g}   {which}: {chosen}\n"
             f"scale_def: {self.config.scale_def if 'parametric' in best and self.config else self.info['scale_def']}   errors: {self.info['error_definition']}   "
             f"fit: {self.info['fit_method']}   AIC = {score:.1f}"
         )

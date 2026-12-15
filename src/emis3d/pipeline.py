@@ -386,13 +386,14 @@ class _TimePrefix(logging.Filter):
         return True
 
 
-def _init_time_worker(run_config: str, ws) -> None:
+def _init_time_worker(run_config: str, ws, settings: dict | None = None) -> None:
     """
     Start of a time-fitting worker process (run, with solver: parametric):
     its own Emis3D object for the run config, made once and used for every
     time the worker is given. What the object prints (the banner, the fit
     reports) is dropped, since the workers would write through each other;
-    warnings are shown, with the time they belong to.
+    warnings are shown, with the time they belong to. settings: what the
+    run was given over its config (run's keep_best).
     """
     from emis3d.emis3D import Emis3D
     from emis3d.workspace import set_workspace
@@ -405,7 +406,13 @@ def _init_time_worker(run_config: str, ws) -> None:
     logging.getLogger().addHandler(handler)
     e = Emis3D(runConfigName=run_config, workspace=ws)
     e.info["numProcessorsFitting"] = 1  # the fitted shape's own amplitude fit stays in this process
+    e.info.update(settings or {})
     _TIME_WORKER["emis3d"] = e
+
+
+def _worker_settings(e) -> dict:
+    """What a run was given over its run config, for its worker processes (which read the run config themselves)."""
+    return {"keep_best": int((getattr(e, "info", None) or {}).get("keep_best", 1) or 1)}
 
 
 def _fit_time(t: float) -> tuple[float, str, float]:
@@ -506,7 +513,7 @@ def _fit_times_together(e, run_config: str, times: list, workers: int, keep_chec
     n = min(int(workers), len(times))
     if n > 1:
         with ProcessPoolExecutor(max_workers=n, mp_context=multiprocessing.get_context("spawn"),
-                                 initializer=_init_time_worker, initargs=(run_config, e.ws)) as executor:
+                                 initializer=_init_time_worker, initargs=(run_config, e.ws, _worker_settings(e))) as executor:
             out = smooth.fit_times(times, _SmoothRunner(executor), settings, fine)
         for path in out["adopted"]:  # in the order of the times
             e._add_results(path)
@@ -543,7 +550,7 @@ def _fit_times_in_parallel(e, run_config: str, times: list, workers: int, keep_c
     files: dict = {}
     # Started fresh ("spawn"), as the radDist-building workers and Util_emis3D.FitPool are
     with ProcessPoolExecutor(max_workers=n, mp_context=multiprocessing.get_context("spawn"),
-                             initializer=_init_time_worker, initargs=(run_config, e.ws)) as executor:
+                             initializer=_init_time_worker, initargs=(run_config, e.ws, _worker_settings(e))) as executor:
         futures = {executor.submit(_fit_time, float(t)): float(t) for t in times}
         try:
             for done, fut in enumerate(as_completed(futures), start=1):
@@ -564,7 +571,7 @@ def _fit_times_in_parallel(e, run_config: str, times: list, workers: int, keep_c
             Path(files[float(t)]).unlink(missing_ok=True)
 
 
-def run(run_config, workspace=None, workers: int | None = None, times=None, plots: bool = True, save: bool = True):
+def run(run_config, workspace=None, workers: int | None = None, times=None, plots: bool = True, save: bool = True, keep_best: int | None = None):
     """
     Fit every evaluation time (the run config's tstart/tend/Nt, or `times`),
     save the best fits and one figure per time. Returns the Emis3D object.
@@ -580,6 +587,11 @@ def run(run_config, workspace=None, workers: int | None = None, times=None, plot
     are fitted together instead of each on its own (_fit_times_together,
     emis3d.smooth), in the workers or in this process.
 
+    keep_best (default: the run config's keep_best) is how many of the best
+    fits of each time are kept: the others are saved with the best
+    (bestFits[t]["next_best"]) and each has its own figure, with one figure
+    comparing them all (Emis3D._plot_time).
+
     The best fits are saved before the figures are drawn, so a figure that
     fails does not lose the fits. With save, every time is also saved on
     its own as soon as it is finished (Emis3D._save_checkpoint), so a run
@@ -591,6 +603,10 @@ def run(run_config, workspace=None, workers: int | None = None, times=None, plot
     e = Emis3D(runConfigName=str(run_config), workspace=workspace)
     if workers is not None:
         e.info["numProcessorsFitting"] = int(workers)
+    if keep_best is not None:
+        if int(keep_best) < 1:
+            raise ValueError(f"keep_best must be >= 1, got {keep_best}")
+        e.info["keep_best"] = int(keep_best)
     after_each = e._save_checkpoint if save else None
     n_workers = int((e.info or {}).get("numProcessorsFitting", 1) or 1)
     todo = []  # the times to share between worker processes or to fit together, if this run does either

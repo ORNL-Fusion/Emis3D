@@ -254,3 +254,93 @@ def test_zoomed_axes_are_scaled_to_the_window():
     assert low < -100.0 and high > 100.0                                                    # everything drawn counts
     assert pbd.limits_within((20.0, 30.0), [(t, y)]) is None
     assert pbd.limits_within((0.0, 4.0), [(t, np.full(t.size, np.nan))]) is None
+
+
+def test_channels_declared_good_are_kept_and_noted(tmp_path, capsys, monkeypatch):
+    write_synthetic(tmp_path)
+    cfg = {"files": [{"input": "CAM.h5", "camera": "CAM"}], "offset": {"window": [49.9, 50.8]},
+           "bad_channels": {"good": ["CAM_01", "CAM_08", "CAM_10"]}}                         # one that passes, the spiky one, the saturated one
+    (tmp_path / "p.yaml").write_text(yaml.safe_dump(cfg))
+    seen = {}
+    real = pbd.plot_file
+    monkeypatch.setattr(pbd, "plot_file", lambda *args, **kwargs: seen.update(kept=kwargs["kept"], bad=args[7]) or real(*args, **kwargs))
+    assert pbd.main([str(tmp_path / "p.yaml")]) == 0
+    out = capsys.readouterr().out
+
+    # --- they are not bad: not in the report's bad channels or the run-config block, and their data are written
+    report = yaml.safe_load((tmp_path / "processed" / "processing_report.yaml").read_text())
+    assert set(report["files"][0]["bad_channels"]) == {"CAM_03", "CAM_06"} == set(seen["bad"])
+    assert report["run_config_block"]["BOLOMETERS"]["CAM"]["badChannels"] == ["CAM_03", "CAM_06"]
+    data = read_h5(str(tmp_path / "processed" / "CAM_PROCESSED.h5"))
+    names = [c.decode() if isinstance(c, bytes) else str(c) for c in data["channelOrder"]]
+    assert np.abs(data["DATA_CALIBRATED"][names.index("CAM_08")]).max() > 0 and np.abs(data["DATA_CALIBRATED"][names.index("CAM_03")]).max() == 0
+
+    # --- and it is said where one looks: what each would have failed, in the output, the report and the titles
+    assert "good CAM_08: listed in bad_channels.good; it would have failed: spiky" in out
+    assert "good CAM_01: listed in bad_channels.good\n" in out                               # it fails nothing
+    declared = report["files"][0]["declared_good"]
+    assert list(declared) == ["CAM_01", "CAM_08", "CAM_10"] and declared["CAM_01"] == [] and declared["CAM_10"][0].startswith("saturated")
+    kept = seen["kept"]
+    assert kept["CAM_01"]["labels"] == [] and kept["CAM_08"]["labels"][0].startswith("spiky_fraction ")
+    assert pbd.good_title([]) == "good (config)"
+    assert pbd.good_title(kept["CAM_08"]["labels"]) == f"good (config); fails {kept['CAM_08']['labels'][0]}"
+    long = pbd.good_title(["negative_fraction 0.35", "spiky_fraction 0.079"])
+    assert len(long) <= pbd.TITLE_WIDTH and long.endswith("…")
+    assert (tmp_path / "processed" / "plots" / "CAM_channels.png").is_file()
+
+
+@pytest.mark.parametrize("block, message", [
+    ({"good": ["CAM_99"]}, "bad_channels.good names 'CAM_99'"),
+    ({"good": ["CAM_04"], "manual": ["CAM_04"]}, "in both bad_channels.good and bad_channels.manual"),
+])
+def test_declared_good_channels_are_checked(tmp_path, block, message):
+    write_synthetic(tmp_path)
+    (tmp_path / "p.yaml").write_text(yaml.safe_dump({"files": [{"input": "CAM.h5"}], "bad_channels": block}))
+    with pytest.raises(ValueError, match=message):
+        pbd.main([str(tmp_path / "p.yaml"), "--dry-run", "--no-plots"])
+
+
+def write_two_cameras(folder: Path):
+    """Two files with different channel names (A_01.., B_01..), as two cameras have."""
+    for cam in ("A", "B"):
+        write_synthetic(folder, name=f"{cam}.h5")
+        with h5py.File(folder / f"{cam}.h5", "r+") as f:
+            del f["channelOrder"]
+            f.create_dataset("channelOrder", data=[f"{cam}_{i + 1:02d}".encode() for i in range(12)])
+    return {"files": [{"input": "A.h5", "camera": "A"}, {"input": "B.h5", "camera": "B"}], "offset": {"window": [49.9, 50.8]}}
+
+
+def test_channel_lists_at_the_top_of_the_config_cover_every_camera(tmp_path, capsys):
+    # One list for all the cameras used to stop at the first file: "names 'B_04', which is not in the file".
+    cfg = write_two_cameras(tmp_path)
+    cfg["bad_channels"] = {"manual": ["A_11", "B_04"], "good": ["B_08"]}                     # the planted faults: 03 dead, 06 flat, 08 spiky, 10 saturated
+    cfg["invert_channels"] = ["A_02"]
+    cfg["files"][1]["bad_channels"] = {"manual": ["B_12"]}                                   # a file's own list is added to the shared one
+    (tmp_path / "p.yaml").write_text(yaml.safe_dump(cfg))
+    assert pbd.main([str(tmp_path / "p.yaml"), "--no-plots"]) == 0
+    report = yaml.safe_load((tmp_path / "processed" / "processing_report.yaml").read_text())
+    bad = {r["camera"]: r["bad_channels"] for r in report["files"]}
+    assert sorted(bad["A"]) == ["A_03", "A_06", "A_08", "A_10", "A_11"] and "manual" in bad["A"]["A_11"][0]
+    assert sorted(bad["B"]) == ["B_03", "B_04", "B_06", "B_10", "B_12"] and "manual" in bad["B"]["B_04"][0] and "manual" in bad["B"]["B_12"][0]
+    assert [list(r["declared_good"]) for r in report["files"]] == [[], ["B_08"]]             # each file notes its own
+    assert report["run_config_block"]["BOLOMETERS"]["B"]["badChannels"] == ["B_03", "B_04", "B_06", "B_10", "B_12"]
+    a, b = (read_h5(str(tmp_path / "processed" / f"{cam}_PROCESSED.h5"))["DATA_CALIBRATED"] for cam in ("A", "B"))
+    assert a[1].min() < -5e6 and b[1].max() > 5e6                                            # A_02 is inverted, B_02 is not
+    assert np.abs(a[10]).max() == 0 and np.abs(b[3]).max() == 0 and np.abs(b[10]).max() > 0  # A_11 and B_04 are zeroed, B_11 is not
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda cfg: cfg.update(bad_channels={"manual": ["A_11", "C_04"]}), "bad_channels.manual names 'C_04', which is in none of the files"),
+    (lambda cfg: cfg.update(bad_channels={"good": ["B_8"]}), "bad_channels.good names 'B_8', which is in none of the files"),
+    (lambda cfg: cfg.update(invert_channels=["A_2"]), "invert_channels names 'A_2', which is in none of the files"),
+    (lambda cfg: cfg["files"][1].update(bad_channels={"manual": ["A_11"]}), "B: bad_channels.manual in this file's entry names 'A_11', which is not in the file"),
+    (lambda cfg: cfg.update(bad_channels={"manual": "A_11"}), "bad_channels.manual must be a list of channel names"),
+    (lambda cfg: (cfg.update(bad_channels={"manual": ["B_04"]}), cfg["files"][1].update(bad_channels={"good": ["B_04"]})), "in both bad_channels.good and bad_channels.manual"),
+])
+def test_a_channel_name_that_matches_no_file_stops_before_anything_is_written(tmp_path, change, message):
+    cfg = write_two_cameras(tmp_path)
+    change(cfg)
+    (tmp_path / "p.yaml").write_text(yaml.safe_dump(cfg))
+    with pytest.raises(ValueError, match=message):
+        pbd.main([str(tmp_path / "p.yaml"), "--no-plots"])
+    assert not (tmp_path / "processed").exists()
