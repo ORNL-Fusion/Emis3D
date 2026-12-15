@@ -79,6 +79,15 @@ class RunConfig:
     # with solver: library these are the best radDists. `emis3d run RUN --times T --best 10` does the same
     keep_best: int = 1
 
+    # --- What a run says while it works
+    # false: no warning for each fitted parameter that ends at a bound ("ring fit: startR at its lower bound ...",
+    # "Best fit at t=...: ..."). A survey of many models (keep_best) has dozens. The fits are still marked: "at bounds"
+    # stays in the saved results, the tables printed at the end and the figures' titles
+    warn_at_bounds: bool = True
+    # A progress line: how many times are fitted, what is being fitted now, the time taken and roughly what is left.
+    # Redrawn in place on a terminal; in a log file, one line a minute. `emis3d run --no-progress` turns it off too
+    progress: bool = True
+
     # --- Optional blocks
     paths: dict = field(default_factory=dict)  # override workspace locations for this run (see emis3d.workspace)
     uncertainty: dict = field(default_factory=dict)  # TPF and other ranges (see emis3d.uncertainty.UncertaintyConfig)
@@ -111,6 +120,9 @@ class RunConfig:
             raise ValueError(f"Unknown error_definition {self.error_definition!r}: {hint}")
         if self.fit_method not in FIT_METHODS:
             raise ValueError(f"Unknown fit_method: {self.fit_method!r}; choose from {FIT_METHODS}")
+        for name in ("warn_at_bounds", "progress"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be true or false, got {getattr(self, name)!r}")
         if isinstance(self.keep_best, bool) or not isinstance(self.keep_best, int) or self.keep_best < 1:
             raise ValueError(f"keep_best must be a whole number >= 1 (how many of the best fits of each time are kept), got {self.keep_best!r}")
         if self.error_floor < 0 or self.error_relative < 0:

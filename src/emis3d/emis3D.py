@@ -205,10 +205,15 @@ class Emis3D:
 
         Returns the times fitted.
         """
+        from emis3d import progress
+
+        bar = progress.current()  # the run's progress line, if it has one (pipeline.run)
         if evalTime is not None:
+            bar.begin(f"t = {float(evalTime):g}")
             self._perform_fit(float(evalTime), cleanup=bool(cleanup))
             if after_each is not None:
                 after_each(float(evalTime))
+            bar.done()
             return [float(evalTime)]
 
         times = self.eval_times()
@@ -216,9 +221,11 @@ class Emis3D:
             raise ValueError("No evaluation times: set tstart (and tend, Nt) in the run config, or pass evalTime")
         for k, t in enumerate(times, start=1):
             logger.info("→ Time %d of %d: %s", k, len(times), t)
+            bar.begin(f"t = {t:g}")
             self._perform_fit(t, cleanup=True if cleanup is None else cleanup)
             if after_each is not None:
                 after_each(t)
+            bar.done()
         return times
 
     def _perform_fit(self, evalTime: float, cleanup: bool = False, fitter=None) -> None:
@@ -285,6 +292,10 @@ class Emis3D:
     # ------------------------------------------------------------------
     # The best fits of a time, not only the best (keep_best)
     # ------------------------------------------------------------------
+
+    def _warn_at_bounds(self) -> bool:
+        """Whether a fitted parameter that ends at a bound is warned about (the run config's warn_at_bounds; it is recorded either way)."""
+        return bool((self.info or {}).get("warn_at_bounds", True))
 
     def _keep_best(self) -> int:
         """How many of the best fits of each time are kept (the run config's keep_best; 1: the best alone)."""
@@ -406,13 +417,19 @@ class Emis3D:
         """
         from emis3d.parametric import CompositeFit
 
+        from emis3d import progress
+
         setup = self._parametric_setup(evalTime)
         cfg, results = setup.cfg, []
-        for model, fit in setup.fits.items():
+        bar, n_models = progress.current(), len(setup.fits)
+        for k, (model, fit) in enumerate(setup.fits.items()):
             logger.info("→ Parametric fit (%s) at t=%s through %s", model, evalTime, ", ".join(setup.names))
             start = fit.start_from({r.model: r for r in results}) if isinstance(fit, CompositeFit) else None
+            what = f"{model} ({k + 1}/{n_models} models)" if n_models > 1 else model
+            bar.within(k / n_models, what)
             result = fit.search(seed=int(cfg.get("seed", 0)), maxiter=int(cfg.get("maxiter", 60)), popsize=int(cfg.get("popsize", 12)),
-                                progress=lambda text: logger.info(text), start=start)
+                                progress=lambda text: logger.info(text), start=start,
+                                tick=lambda share, k=k, what=what: bar.within((k + share) / n_models, what))
             logger.info("→ %s", result.summary())
             results.append(result)
         self._adopt_parametric(evalTime, setup, results)
@@ -480,6 +497,7 @@ class Emis3D:
                                     bounds=(cfg.get("bounds") or {}).get(model), fixed=fixed, supersample=cfg.get("supersample"),
                                     a_bounds=self.config.amplitude_bounds(), b_bounds=self.config.decay_bounds(),
                                     vary_peak=vary_peak, peak_shift_max_degrees=peak_max, toroidal_floor=floor)
+            fit.warn_at_bounds = self._warn_at_bounds()
             templates[model] = template
             fits[model] = fit
         return SimpleNamespace(cfg=cfg, names=names, matrices=matrices, fits=fits, templates=templates)
@@ -1478,8 +1496,12 @@ class Emis3D:
             pool = Util_emis3D.FitPool(workers)
             self._fit_pool = pool
 
+        from emis3d import progress
+
+        bar = progress.current()
         errors = []
-        for ii, fit, error in pool.map(jobs):
+        # (a parametric run has one candidate here, its fitted shape: its progress is the models', reported by _fit_parametric)
+        for ii, fit, error in pool.map(jobs, tick=(lambda k, n: bar.within(k / n, f"{k}/{n} radDists")) if len(jobs) > 1 else None):
             if fit is None:
                 self.fits[evalTime]["scores"][ii] = np.inf
                 errors.append((ii, error))
@@ -1595,7 +1617,7 @@ class Emis3D:
         flags = at_bounds({n: fitted[n].value for n in fitted if fitted[n].vary},
                           {n: (fitted[n].min, fitted[n].max) for n in fitted if fitted[n].vary and np.isfinite(fitted[n].min) and np.isfinite(fitted[n].max)})
         self.bestFits[evalTime]["at_bounds"] = flags
-        for flag in flags if announce else []:
+        for flag in flags if announce and self._warn_at_bounds() else []:
             logger.warning("Best fit at t=%s: %s (widen it in the run config's bounds, or consider other radDists)", evalTime, flag)
         if getattr(self, "parametric", {}).get(evalTime) is not None:
             self.bestFits[evalTime]["parametric"] = self.parametric[evalTime]

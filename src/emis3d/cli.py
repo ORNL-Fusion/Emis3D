@@ -15,7 +15,7 @@ The ``emis3d`` command.
     emis3d build-mapping MACHINE --matrix M --equilibrium G --injection DEG
                                            build the field-line mapping for the helical model (cached)
     emis3d check RUN                       find problems in a run config and its files
-    emis3d run RUN [--times T ...] [--workers N] [--no-plots] [--best N]
+    emis3d run RUN [--times T ...] [--workers N] [--no-plots] [--best N] [--no-progress]
                                            fit every evaluation time, save figures and results
 """
 
@@ -224,7 +224,8 @@ def cmd_run(args) -> int:
     from emis3d.pipeline import run
 
     times = parse_times(args.times) if args.times else None
-    e = run(args.config, workspace=args.workspace, workers=args.workers, times=times, plots=not args.no_plots, keep_best=args.best)
+    e = run(args.config, workspace=args.workspace, workers=args.workers, times=times, plots=not args.no_plots, keep_best=args.best,
+            progress=False if args.no_progress else None)
     for t in sorted(e.bestFits):
         best = e.bestFits[t]
         rad = best.get("radiation_distribution", {})
@@ -326,6 +327,7 @@ def main(argv=None) -> int:
     pn.add_argument("--workers", type=int, help="processes fitting at once: the radDists of a time (solver: library), "
                     "or whole times (solver: parametric). Default: numProcessorsFitting")
     pn.add_argument("--no-plots", action="store_true", help="skip the figures")
+    pn.add_argument("--no-progress", action="store_true", help="no progress line while fitting (default: the run config's progress, which is on)")
     pn.add_argument("--best", type=int, metavar="N", help="keep the N best fits of each time, not only the best: saved with it, a figure for "
                     "each and one comparing them (to see which structures fit a time: --times T --best 10). Default: the run config's keep_best")
     pn.add_argument("--workspace")

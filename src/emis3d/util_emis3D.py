@@ -601,7 +601,8 @@ class FitPool:
     MIN_JOBS_PER_WORKER fits per worker (a typical fit takes 20-50 ms, so
     about a second of work each); smaller batches run serially, unless the
     pool is already running. Results come back in job order as
-    (index, fit or None, error or None).
+    (index, fit or None, error or None). map's tick, if given, is called
+    with (jobs done, jobs) as the results come in.
     """
 
     MIN_JOBS_PER_WORKER = 50
@@ -610,16 +611,22 @@ class FitPool:
         self.workers = max(1, int(workers))
         self._executor = None
 
-    def map(self, jobs: list) -> list:
-        if self.workers == 1 or len(jobs) < 2:
-            return [_fit_job(job) for job in jobs]
-        if self._executor is None and len(jobs) < self.MIN_JOBS_PER_WORKER * self.workers:
-            return [_fit_job(job) for job in jobs]
-        if self._executor is None:
-            self._executor = ProcessPoolExecutor(max_workers=self.workers, mp_context=multiprocessing.get_context("spawn"))
-        # Several jobs per message; the shared data_dict is sent once per chunk
-        chunksize = max(1, len(jobs) // (4 * self.workers))
-        return list(self._executor.map(_fit_job, jobs, chunksize=chunksize))
+    def map(self, jobs: list, tick=None) -> list:
+        serial = self.workers == 1 or len(jobs) < 2 or (self._executor is None and len(jobs) < self.MIN_JOBS_PER_WORKER * self.workers)
+        if serial:
+            results = (_fit_job(job) for job in jobs)
+        else:
+            if self._executor is None:
+                self._executor = ProcessPoolExecutor(max_workers=self.workers, mp_context=multiprocessing.get_context("spawn"))
+            # Several jobs per message; the shared data_dict is sent once per chunk
+            chunksize = max(1, len(jobs) // (4 * self.workers))
+            results = self._executor.map(_fit_job, jobs, chunksize=chunksize)
+        out = []
+        for result in results:
+            out.append(result)
+            if tick is not None:
+                tick(len(out), len(jobs))
+        return out
 
     def close(self) -> None:
         if self._executor is not None:

@@ -205,6 +205,9 @@ class ParametricFit:
     b_bounds   : bounds of the toroidal decay; default DECAY_BOUNDS for the scale_def
     """
 
+    # Warn when a fitted parameter ends at a bound (the run config's warn_at_bounds; Emis3D._parametric_setup sets it)
+    warn_at_bounds = True
+
     def __init__(self, model: str, template, matrices: list, data: dict, scale_def: str, injection_deg: float,
                  bounds: dict | None = None, fixed: dict | None = None, supersample=None,
                  a_bounds: tuple | None = None, b_bounds: tuple | None = None,
@@ -407,14 +410,31 @@ class ParametricFit:
 
     # ------------------------------------------------------------------
     def search(self, seed: int = 0, maxiter: int = 60, popsize: int = 12, tol: float = 1e-3, progress=None,
-               start: dict | None = None) -> ParametricResult:
-        """Global search on the coarsest matrix, then a least-squares polish on the finest."""
-        best, stage = self.global_search(seed=seed, maxiter=maxiter, popsize=popsize, tol=tol, progress=progress, start=start)
-        return self.refine(self.matrices[-1], best, progress=progress, stages=[stage])
+               start: dict | None = None, tick=None) -> ParametricResult:
+        """
+        Global search on the coarsest matrix, then a least-squares polish on
+        the finest. tick: optional callable(share), called through the fit
+        with how far it is (0 to 1; the search's generations out of maxiter
+        are most of it, and it may finish early).
+        """
+        search_share = 0.9  # of a fit's time, roughly: the polish is the rest
+        best, stage = self.global_search(seed=seed, maxiter=maxiter, popsize=popsize, tol=tol, progress=progress, start=start,
+                                         tick=(lambda share: tick(search_share * share)) if tick else None)
+        if tick:
+            tick(search_share)
+        result = self.refine(self.matrices[-1], best, progress=progress, stages=[stage])
+        if tick:
+            tick(1.0)
+        return result
 
     def global_search(self, seed: int = 0, maxiter: int = 60, popsize: int = 12, tol: float = 1e-3, progress=None,
-                      start: dict | None = None) -> tuple[dict, dict]:
-        """Differential evolution on the coarsest matrix: (the searched parameters' best values, the stage's record)."""
+                      start: dict | None = None, tick=None) -> tuple[dict, dict]:
+        """
+        Differential evolution on the coarsest matrix: (the searched
+        parameters' best values, the stage's record). tick: optional
+        callable(share), called after each generation with the share of
+        maxiter done.
+        """
         say = progress or (lambda text: None)
         lo = np.array([self.bounds[n][0] for n in self.names])
         hi = np.array([self.bounds[n][1] for n in self.names])
@@ -431,6 +451,14 @@ class ParametricFit:
             x0 = np.where(np.isfinite(x0), x0, mid)
             margin = 1e-9 * (hi - lo)  # strictly inside: SciPy rescales x0 and a value on a bound can round outside
             extra["x0"] = np.clip(x0, lo + margin, hi - margin)
+        if tick:
+            generations = [0]
+
+            def after_generation(xk, convergence=None):  # SciPy calls it once a generation
+                generations[0] += 1
+                tick(min(generations[0] / max(maxiter, 1), 1.0))
+
+            extra["callback"] = after_generation
         de = differential_evolution(objective, list(zip(lo, hi, strict=True)), maxiter=maxiter, popsize=popsize, tol=tol,
                                     polish=False, **cast(Any, extra))
         best = dict(zip(self.names, de.x, strict=True))
@@ -497,7 +525,7 @@ class ParametricFit:
         # a floor at zero is an answer (none needed), not a limit; at its upper bound it is flagged
         flags += [f"{n} at its upper bound {self.amp_bounds(n)[1]:g}" for n in self.amp_names
                   if (n == "c" or n.startswith("c_")) and values.get(n, 0.0) >= self.amp_bounds(n)[1] * (1 - 1e-6)]
-        for flag in flags:
+        for flag in flags if self.warn_at_bounds else []:  # the result carries the flags either way
             logger.warning("%s fit: %s (widen the bound, or consider another model)", self.model, flag)
         X = self.design(G1, {n: values[n] for n in self.names})
         ref = self._scale_ref(d, X.sum(axis=1))

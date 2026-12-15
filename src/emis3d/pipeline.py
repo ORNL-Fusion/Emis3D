@@ -10,12 +10,13 @@ scripts/make_radDists.py and scripts/run_emis3D.py):
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import multiprocessing
 import os
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -478,17 +479,29 @@ class _SmoothRunner:
     """Carries out emis3d.smooth.fit_times's jobs: in worker processes (executor), or in this one with its own Emis3D object."""
 
     JOBS = {"search": _smooth_search, "update": _smooth_update, "adopt": _smooth_adopt}
+    STAGES = {"search": "search", "update": "local fit", "adopt": "finishing fit"}  # what the progress line counts in each
 
     def __init__(self, executor=None):
         self.executor = executor
 
     def run(self, kind: str, jobs: list) -> list:
+        from emis3d import progress
+
         fn = self.JOBS[kind]
+        bar = progress.current()
+        bar.restart(len(jobs), self.STAGES[kind], "fitting the times together")
+        out = []
         if self.executor is None:
-            return [fn(*job) for job in jobs]
+            for job in jobs:
+                out.append(fn(*job))
+                bar.done()
+            return out
         futures = [self.executor.submit(fn, *job) for job in jobs]
         try:
-            return [f.result() for f in futures]
+            for f in futures:  # in the jobs' order, which is the order of the results
+                out.append(f.result())
+                bar.done()
+            return out
         except BaseException:
             for f in futures:
                 f.cancel()
@@ -529,6 +542,15 @@ def _fit_times_together(e, run_config: str, times: list, workers: int, keep_chec
           + smooth.table(out["reports"]), flush=True)
 
 
+def _as_completed(futures, meanwhile, every: float = 1.0):
+    """The futures as they finish, like concurrent.futures.as_completed, calling meanwhile() about every `every` seconds while waiting."""
+    pending = set(futures)
+    while pending:
+        finished, pending = wait(pending, timeout=every, return_when=FIRST_COMPLETED)
+        meanwhile()
+        yield from finished
+
+
 def _fit_times_in_parallel(e, run_config: str, times: list, workers: int, keep_checkpoints: bool) -> None:
     """
     Fit the times of a parametric run in worker processes, one time each at a
@@ -546,6 +568,10 @@ def _fit_times_in_parallel(e, run_config: str, times: list, workers: int, keep_c
     n = min(int(workers), len(times))
     width = len(str(len(times)))
     print(f"Fitting {len(times)} times in {n} worker processes", flush=True)
+    from emis3d import progress
+
+    bar = progress.current()
+    bar.begin(f"{n} worker processes")
     start, fitting = time.perf_counter(), 0.0
     files: dict = {}
     # Started fresh ("spawn"), as the radDist-building workers and Util_emis3D.FitPool are
@@ -553,13 +579,14 @@ def _fit_times_in_parallel(e, run_config: str, times: list, workers: int, keep_c
                              initializer=_init_time_worker, initargs=(run_config, e.ws, _worker_settings(e))) as executor:
         futures = {executor.submit(_fit_time, float(t)): float(t) for t in times}
         try:
-            for done, fut in enumerate(as_completed(futures), start=1):
+            for done, fut in enumerate(_as_completed(futures, bar.refresh), start=1):
                 t, path, seconds = fut.result()
                 files[t] = path
                 fitting += seconds
                 left = fitting / done * (len(times) - done) / n  # the mean time of a fit, for what is left, shared by the workers
                 print(f"[{done:>{width}}/{len(times)}] t = {t:g}: fitted in {_clock(seconds)}"
                       f" | elapsed {_clock(time.perf_counter() - start)}, left ~{_clock(left)}", flush=True)
+                bar.done()
         except BaseException:
             running = sum(f.running() for f in futures)
             print(f"A time failed: finishing the {running} being fitted, dropping the rest", file=sys.stderr, flush=True)
@@ -571,7 +598,25 @@ def _fit_times_in_parallel(e, run_config: str, times: list, workers: int, keep_c
             Path(files[float(t)]).unlink(missing_ok=True)
 
 
-def run(run_config, workspace=None, workers: int | None = None, times=None, plots: bool = True, save: bool = True, keep_best: int | None = None):
+def _progress_line(e, times, wanted: bool | None, shared: bool):
+    """
+    The progress line of a run (emis3d.progress.Progress), or None: when it
+    is turned off (run's progress, else the run config's), or when the times
+    are shared between workers or fitted together and the output is not a
+    terminal (those print their own line for each time or stage).
+    """
+    from emis3d.progress import Progress
+
+    info = getattr(e, "info", None) or {}
+    if not (bool(info.get("progress", True)) if wanted is None else bool(wanted)):
+        return None
+    count = len(times) if times is not None else len(e.eval_times()) if hasattr(e, "eval_times") else 0
+    bar = Progress(count)
+    return None if shared and not bar.in_place else bar
+
+
+def run(run_config, workspace=None, workers: int | None = None, times=None, plots: bool = True, save: bool = True, keep_best: int | None = None,
+        progress: bool | None = None):
     """
     Fit every evaluation time (the run config's tstart/tend/Nt, or `times`),
     save the best fits and one figure per time. Returns the Emis3D object.
@@ -591,6 +636,13 @@ def run(run_config, workspace=None, workers: int | None = None, times=None, plot
     fits of each time are kept: the others are saved with the best
     (bestFits[t]["next_best"]) and each has its own figure, with one figure
     comparing them all (Emis3D._plot_time).
+
+    progress (default: the run config's progress, which is on unless set
+    to false) shows a progress line while the times are fitted
+    (emis3d.progress): redrawn in place on a terminal, a line a minute in a
+    log file. With worker processes on the times, or the times fitted
+    together, those already print a line for each time or stage, so the
+    progress line is only drawn on a terminal.
 
     The best fits are saved before the figures are drawn, so a figure that
     fails does not lose the fits. With save, every time is also saved on
@@ -618,16 +670,19 @@ def run(run_config, workspace=None, workers: int | None = None, times=None, plot
         together = smooth.settings(config.parametric) is not None
         if n_workers > 1 or together:
             todo = e.eval_times() if times is None else [float(t) for t in times]
+    shared = len(todo) > 1 and (together or n_workers > 1)  # the times go to worker processes, or are fitted together
+    bar = _progress_line(e, times, progress, shared)
     try:
-        if len(todo) > 1 and together:
-            _fit_times_together(e, str(run_config), todo, n_workers, keep_checkpoints=save)
-        elif len(todo) > 1 and n_workers > 1:
-            _fit_times_in_parallel(e, str(run_config), todo, n_workers, keep_checkpoints=save)
-        elif times is None:
-            e._perform_fits(after_each=after_each)
-        else:
-            for t in times:
-                e._perform_fits(evalTime=float(t), cleanup=True, after_each=after_each)
+        with bar if bar is not None else contextlib.nullcontext():
+            if len(todo) > 1 and together:
+                _fit_times_together(e, str(run_config), todo, n_workers, keep_checkpoints=save)
+            elif len(todo) > 1 and n_workers > 1:
+                _fit_times_in_parallel(e, str(run_config), todo, n_workers, keep_checkpoints=save)
+            elif times is None:
+                e._perform_fits(after_each=after_each)
+            else:
+                for t in times:
+                    e._perform_fits(evalTime=float(t), cleanup=True, after_each=after_each)
     finally:
         e.close()
     if save:
