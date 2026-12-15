@@ -13,6 +13,7 @@ Added new Helical class that expands with the field lines, moved old helical cla
 import logging
 import os
 
+import numba as nb
 import numpy as np
 from cherab.tools.emitters import RadiationFunction
 from cherab.core.math import AxisymmetricMapper, CylindricalTransform, Interpolate2DLinear
@@ -1222,6 +1223,80 @@ class Helical(RadDist):
         return [[phi % (2.0 * np.pi)] for _ in range(num_channels)]
 
 
+HELICAL_RING_VERTICAL_EXTENT = 3.0  # the vertical extension of the plasma assumed by the HelicalRing cross-section (hardcoded for now)
+
+
+def helical_ring_section(R, z, flR, flZ, sigma_R: float, sigma_z: float, major_radius: float):
+    """
+    The HelicalRing cross-section at points (R, z) of a poloidal plane the
+    field line crosses at (flR, flZ): a bivariate normal distribution about
+    that point, elongated in the approximate poloidal direction of the field
+    line.
+
+    (R, z) is decomposed into the direction from the machine's centre
+    (major_radius, 0) to the field line's point, with z compressed by
+    HELICAL_RING_VERTICAL_EXTENT ("parallel": roughly across the flux
+    surfaces), and the direction perpendicular to it (roughly along them).
+    The width is sigma_z [m] in the parallel direction and
+    sigma_z x sigma_R in the perpendicular one: sigma_R is the elongation,
+    a number, not a length.
+    """
+    # "cent0" = (major radius, zoffset), "cent1" = (flR, flZ), "point" = (R,Z)
+    cent0ToCent1Vec = [flR - major_radius, flZ / HELICAL_RING_VERTICAL_EXTENT]
+    cent0ToCent1VecMag = np.sqrt(cent0ToCent1Vec[0] ** 2 + cent0ToCent1Vec[1] ** 2)
+    cent0ToCent1VecNormed = [x / cent0ToCent1VecMag for x in cent0ToCent1Vec]
+    perpVecNormed = [-cent0ToCent1VecNormed[1], cent0ToCent1VecNormed[0]]
+    cent1ToPointVec = [R - flR, z - flZ]
+    paralleldist = cent1ToPointVec[0] * cent0ToCent1VecNormed[0] + cent1ToPointVec[1] * cent0ToCent1VecNormed[1]
+    perpdist = cent1ToPointVec[0] * perpVecNormed[0] + cent1ToPointVec[1] * perpVecNormed[1]
+    return (1.0 / (2.0 * np.pi * sigma_R * (sigma_z**2))) * np.exp(-0.5 * (perpdist**2) / (sigma_z * sigma_R) ** 2) * np.exp(-0.5 * (paralleldist**2) / sigma_z**2)
+
+
+@nb.njit(cache=True)
+def _helical_ring_on_grid(eps, r_centers, z_centers, dR, dz, flR, flZ, weight, sigma_R, sigma_z, major_radius, vertical, n_sub, inside):
+    """
+    Add to eps[n_r, n_phi, n_z] the HelicalRing cross-section about the
+    field line's point (flR[k], flZ[k]) in every sector k where the line is
+    (not NaN), times weight[k]: each voxel takes the mean over n_sub x n_sub
+    points in its (R, z) cell (helical_ring_section's formula), within
+    eight widths of the point (beyond, it is below 1e-14 of the peak: a
+    nearer cut would make the field jump as cells enter and leave, which a
+    least-squares fit's finite differences cannot take), and only cells
+    inside the wall.
+    """
+    par, perp = sigma_z, sigma_z * sigma_R
+    reach = 8.0 * max(par, perp)
+    norm = 1.0 / (2.0 * np.pi * sigma_R * sigma_z * sigma_z) / (n_sub * n_sub)
+    r_first, z_first = r_centers[0] - 0.5 * dR, z_centers[0] - 0.5 * dz
+    n_r, n_z = r_centers.size, z_centers.size
+    for k in range(flR.size):
+        R0, Z0 = flR[k], flZ[k]
+        if not (R0 == R0 and Z0 == Z0) or weight[k] == 0.0:
+            continue
+        ux, uy = R0 - major_radius, Z0 / vertical
+        mag = np.sqrt(ux * ux + uy * uy)
+        if mag == 0.0:
+            continue
+        ux, uy = ux / mag, uy / mag
+        i0, i1 = max(int(np.floor((R0 - reach - r_first) / dR)), 0), min(int(np.floor((R0 + reach - r_first) / dR)) + 1, n_r)
+        j0, j1 = max(int(np.floor((Z0 - reach - z_first) / dz)), 0), min(int(np.floor((Z0 + reach - z_first) / dz)) + 1, n_z)
+        for i in range(i0, i1):
+            for j in range(j0, j1):
+                if not inside[i, j]:
+                    continue
+                total = 0.0
+                for a in range(n_sub):
+                    x = r_centers[i] + ((a + 0.5) / n_sub - 0.5) * dR - R0
+                    for b in range(n_sub):
+                        y = z_centers[j] + ((b + 0.5) / n_sub - 0.5) * dz - Z0
+                        d_par = x * ux + y * uy
+                        d_perp = -x * uy + y * ux
+                        q = (d_perp / perp) ** 2 + (d_par / par) ** 2
+                        if q < 64.0:  # within eight widths, as an ellipse: most of a long thin shape's box is outside it
+                            total += np.exp(-0.5 * q)
+                eps[i, k, j] += weight[k] * norm * total
+
+
 class HelicalRing(RadDist):
     """
     HelicalRing radDist class used to produce radDist based on the magnetic
@@ -1315,33 +1390,11 @@ class HelicalRing(RadDist):
 
         localEmis = {}
 
-        vertExtendParam = 3.0  # for vertical extension of plasma... hardcoded for now
-
         # next we need the R,Z position of our helical structure at this phi
         flR, flZ = self.tokamak.find_RZ_Fline(str(self.info["startPhi"]), emissionName, inputPhis=phi)
 
-        # now for bivariate normal distribution in poloidal plane.
-        # elongated in approximate poloidal direction of field line
-
-        # first we need to decompose (R,Z) in terms of parallel/perpendicular
-        # to approximate field line. Approximated as the perpendicular direction
-        # to the vector from (major radius, zoffset) to (flR, flZ)
-        # "cent0" = (major radius, zoffset), "cent1" = (flR, flZ), "point" = (R,Z)
         if self.tokamak.info is not None:
-            cent0ToCent1Vec = [flR - self.tokamak.info["MACHINE"]["majorRadius"], flZ]
-            cent0ToCent1Vec[1] = cent0ToCent1Vec[1] / vertExtendParam
-            cent0ToCent1VecMag = np.sqrt(cent0ToCent1Vec[0] ** 2 + cent0ToCent1Vec[1] ** 2)
-            cent0ToCent1VecNormed = [x / cent0ToCent1VecMag for x in cent0ToCent1Vec]
-            perpVecNormed = [-cent0ToCent1VecNormed[1], cent0ToCent1VecNormed[0]]
-            cent1ToPointVec = [R - flR, z - flZ]
-            paralleldist = cent1ToPointVec[0] * cent0ToCent1VecNormed[0] + cent1ToPointVec[1] * cent0ToCent1VecNormed[1]
-            perpdist = cent1ToPointVec[0] * perpVecNormed[0] + cent1ToPointVec[1] * perpVecNormed[1]
-
-            emis = (
-                (1.0 / (2.0 * np.pi * self.info["sigma_R"] * (self.info["sigma_z"] ** 2)))
-                * np.exp(-0.5 * (perpdist**2) / (self.info["sigma_z"] * self.info["sigma_R"]) ** 2)
-                * np.exp(-0.5 * (paralleldist**2) / self.info["sigma_z"] ** 2)
-            )
+            emis = helical_ring_section(R, z, flR, flZ, self.info["sigma_R"], self.info["sigma_z"], self.tokamak.info["MACHINE"]["majorRadius"])
             # A fractional last revolution stops part of the way round: no emission
             # at the angles it does not reach
             emis = np.where(self.tokamak.fieldline_covers(str(self.info["startPhi"]), emissionName, phi), emis, 0.0)
@@ -1813,6 +1866,157 @@ class FieldAlignedSource(RadDist):
         return [[phi] for _ in bolo_info["CHANNEL_TAGS"]]
 
 
+class HelicalRingOnGrid(RadDist):
+    """
+    The HelicalRing structure on a geometry matrix's voxel grid, for the
+    parametric solver (its helicalring model): the field line through
+    (startR, startZ) on the source plane, followed numTransits turns each
+    way, with the HelicalRing cross-section about it at every toroidal angle
+    (helical_ring_section: sigma_z across the flux surfaces, sigma_z x
+    sigma_R along them) and a decay along the field,
+
+        exp(-decay dphi^2)      going counter-clockwise (phi increasing),
+        exp(-decay_cw dphi^2)   going clockwise,
+
+    where dphi is the toroidal angle travelled from the source plane, on
+    through the later turns. The two decays are the library solver's
+    b_counterClock and b_clockwise: an asymmetric Gaussian in the angle
+    travelled. Without decay_cw, both directions take decay.
+
+    The library's HelicalRing traces its line when it is built and is
+    observed by ray tracing; here the start point moves at every trial of a
+    fit, so the line is traced from a table of the field (FieldTable, tens
+    of microseconds) and the emissivity is put straight onto the voxels.
+    The line stops where it leaves the vessel.
+
+    Settings: startR, startZ, sigma_R, sigma_z, decay, decay_cw, numTransits,
+    phi_source [deg] (the source plane; default the injector's) and
+    matrixPath (the matrix whose grid plots and _evaluate use).
+    """
+
+    SAVE_KEYS = (("sigma_R", "sigma_R"), ("sigma_z", "sigma_z"), ("decay", "decay"), ("decay_cw", "decay_cw"), ("numTransits", "transits"),
+                 ("phi_source", "phi"))
+    BY_SECTOR = True  # voxel_emissivity can fill only some toroidal sectors (GeometryMatrix.emissivity_on_grid asks for the ones seen)
+    STEPS_PER_TURN = 720  # of the traced line: half a degree
+    RESOLVED = 0.02  # [m] the narrowest width the voxel averages resolve (the spacing of the points averaged in each voxel)
+
+    def __init__(self, startR=None, startZ=None, config=None):
+        config = {} if config is None else config
+        super().__init__(startR=float(config.get("startR", 0.0) if startR is None else startR),
+                         startZ=float(config.get("startZ", 0.0) if startZ is None else startZ), config=config)
+        self.info["distType"] = "helicalRingOnGrid"
+        self.info["emissionNames"] = ["helicalRing"]
+        self.info.setdefault("decay", 0.0)
+        self.info.setdefault("decay_cw", None)
+        self.info.setdefault("numTransits", 1)
+        self._table = None
+        self._line: tuple | None = None
+        self._grid_eps = None
+        if not self.info.get("eqFileName"):
+            raise ValueError("the helicalring model follows a field line: it needs an equilibrium (eqFileName; parametric.equilibrium in a run config)")
+        self._build_tokamak(tokamakName=self.info["tokamakName"], mode="Build", reflections=False, eqFileName=self.info["eqFileName"])
+        if self.tokamak.gfile is None:
+            raise ValueError(f"the equilibrium {self.info['eqFileName']!r} could not be loaded: the helicalring model needs it")
+
+    # --- the field line ---------------------------------------------------
+    def field_line(self) -> dict:
+        """The line from the current (startR, startZ): {direction: (angle travelled [rad], R, z)}, NaN past where it leaves the vessel."""
+        from emis3d.fieldline_tracer import FieldTable
+
+        if self._table is None:
+            wall = self.tokamak.wall
+            pad = 0.02
+            self._table = FieldTable(self.tokamak.gfile, (wall["minr"] - pad, wall["maxr"] + pad), (wall["minz"] - pad, wall["maxz"] + pad),
+                                     inside=self.tokamak._inside_tokamak)
+        key = (float(self.info["startR"]), float(self.info["startZ"]), float(self.info["numTransits"]))
+        if self._line is None or self._line[0] != key:
+            self._line = (key, {d: self._table.trace(key[0], key[1], d, key[2], steps_per_turn=self.STEPS_PER_TURN) for d in (1, -1)})
+        return self._line[1]
+
+    def _source_angle(self) -> float:
+        phi = self.info.get("phi_source")
+        return float(np.deg2rad(float(self.info["injectionLocation"]) if phi is None else float(phi)))
+
+    def _matrix(self):
+        from emis3d.geometry import cached_matrix
+
+        if not self.info.get("matrixPath"):
+            raise ValueError("no geometry matrix for this radDist's grid (matrixPath)")
+        return cached_matrix(self.info["matrixPath"])
+
+    def voxel_emissivity(self, G=None, sectors=None) -> np.ndarray:
+        """
+        The emissivity on a geometry matrix's voxels (default: the matrix of
+        matrixPath), from the current settings. sectors: optional boolean per
+        toroidal sector; only those are filled (the rest stay zero), which is
+        all the signals need when the cameras see a few sectors of many.
+        """
+        G = self._matrix() if G is None else G
+        g = G.grid
+        dR, dz = float(np.diff(g.r_edges).mean()), float(np.diff(g.z_edges).mean())
+        sigma_R, sigma_z = float(self.info["sigma_R"]), float(self.info["sigma_z"])
+        if not (sigma_R > 0 and sigma_z > 0):
+            raise ValueError(f"helicalring: sigma_R and sigma_z must be positive, got {sigma_R}, {sigma_z}")
+        # points per voxel edge: by the grid alone (their spacing at most RESOLVED), so the field is smooth in the widths
+        n_sub = int(np.clip(np.ceil(max(dR, dz) / self.RESOLVED), 1, 8))
+        decays = {1: float(self.info["decay"]), -1: float(self.info["decay"] if self.info.get("decay_cw") is None else self.info["decay_cw"])}
+        inside = np.ascontiguousarray(G.inside_wall.reshape(g.n_r, g.n_phi, g.n_z)[:, 0, :])
+        eps = np.zeros((g.n_r, g.n_phi, g.n_z))
+        two_pi, phi0 = 2.0 * np.pi, self._source_angle()
+        major_radius = float(self.tokamak.info["MACHINE"]["majorRadius"])
+        for direction, (travelled, lineR, lineZ) in self.field_line().items():
+            for turn in range(int(np.ceil(float(self.info["numTransits"])))):
+                delta = (direction * (g.phi_centers - phi0)) % two_pi + turn * two_pi  # the angle travelled to each sector on this pass
+                flR = np.interp(delta, travelled, lineR, left=np.nan, right=np.nan)
+                flZ = np.interp(delta, travelled, lineZ, left=np.nan, right=np.nan)
+                weight = np.exp(-decays[direction] * delta**2)
+                if sectors is not None:
+                    weight = np.where(sectors, weight, 0.0)
+                _helical_ring_on_grid(eps, g.r_centers, g.z_centers, dR, dz, flR, flZ, weight,
+                                      sigma_R, sigma_z, major_radius, HELICAL_RING_VERTICAL_EXTENT, n_sub, inside)
+        return eps.ravel()
+
+    def source_on(self, f) -> np.ndarray:
+        """
+        The cross-section on the source plane (peak 1) at the points f.pixel_R,
+        f.pixel_z, as FieldAlignedSource.source_on gives a mapped model's
+        source: what tools that draw a model's shape on its plane ask for.
+        """
+        section = helical_ring_section(np.asarray(f.pixel_R, dtype=float), np.asarray(f.pixel_z, dtype=float), float(self.info["startR"]),
+                                       float(self.info["startZ"]), float(self.info["sigma_R"]), float(self.info["sigma_z"]),
+                                       float(self.tokamak.info["MACHINE"]["majorRadius"]))
+        return section * (2.0 * np.pi * float(self.info["sigma_R"]) * float(self.info["sigma_z"]) ** 2)
+
+    # --- off the grid: plots and cross-sections -----------------------------
+    def _interpolator(self):
+        """3-D linear interpolation of the voxel emissivity (periodic in phi), rebuilt when the settings change."""
+        key = tuple(None if self.info.get(k) is None else float(self.info[k])
+                    for k in ("startR", "startZ", "sigma_R", "sigma_z", "decay", "decay_cw", "numTransits", "phi_source"))
+        if self._grid_eps is None or self._grid_eps[0] != key:
+            from scipy.interpolate import RegularGridInterpolator
+
+            g = self._matrix().grid
+            eps = self.voxel_emissivity().reshape(g.n_r, g.n_phi, g.n_z)
+            phi = np.concatenate([g.phi_centers, [g.phi_centers[0] + 2.0 * np.pi]])  # periodic
+            vals = np.concatenate([eps, eps[:, :1, :]], axis=1)
+            self._grid_eps = (key, RegularGridInterpolator((g.r_centers, phi, g.z_centers), vals, bounds_error=False, fill_value=0.0), g.phi_centers[0])
+        return self._grid_eps[1], self._grid_eps[2]
+
+    def _evaluate(self, R, z, phi, emissionName=None):
+        if emissionName is None:
+            emissionName = self.emissionName
+        interp, first = self._interpolator()
+        R, z = np.ravel(R), np.ravel(z)
+        phi_w = (np.ravel(np.broadcast_to(phi, R.shape)) - first) % (2.0 * np.pi) + first
+        return {emissionName: np.asarray(interp(np.column_stack([R, phi_w, z])), dtype=float)}
+
+    def _observed_phi_loc(self, bolo_info=None, emissionName=None):
+        if not bolo_info:
+            return []
+        phi = float(np.deg2rad(bolo_info["CAMERA_POSITION_R_Z_PHI"][2])) % (2.0 * np.pi)
+        return [[phi] for _ in bolo_info["CHANNEL_TAGS"]]
+
+
 class Composite(RadDist):
     """
     A parametric fit's result as one radDist (emis3d.parametric): the fitted
@@ -2116,7 +2320,7 @@ def from_info(info: dict) -> "RadDist":
         cls = NIMROD if kind == "nimrod" else M3DC1
         return cls(config["sourceFile"], config["timestep"], config=config)
     classes = {"elongatedring": ElongatedRing, "squaretube": SquareTube, "helical": Helical, "helicalring": HelicalRing, "fluxshell": FluxShell,
-               "fieldaligned": FieldAlignedSource}
+               "fieldaligned": FieldAlignedSource, "helicalringongrid": HelicalRingOnGrid}
     if kind not in classes:
         raise ValueError(f"Cannot rebuild radDist of type {info.get('distType')!r}")
     return classes[kind](startR=config.get("startR"), startZ=config.get("startZ"), config=config)

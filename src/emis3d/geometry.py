@@ -160,7 +160,10 @@ class GeometryMatrix:
         only the voxels some channel sees are evaluated; the rest are zero.
         """
         if hasattr(radDist, "voxel_emissivity"):  # already on this grid (a field-aligned source)
-            eps = np.asarray(radDist.voxel_emissivity(self), dtype=float)
+            if only_seen and getattr(radDist, "BY_SECTOR", False):  # built a sector at a time: only the sectors some channel sees
+                eps = np.asarray(radDist.voxel_emissivity(self, sectors=self.seen_sectors()), dtype=float)
+            else:
+                eps = np.asarray(radDist.voxel_emissivity(self), dtype=float)
             eps[~self.inside_wall] = 0.0
             return eps
         g = self.grid
@@ -212,6 +215,14 @@ class GeometryMatrix:
                         total += np.asarray(vals, dtype=float)
             eps[idx[use]] = total / (n_rz * n_rz * n_ph)
         return eps
+
+    def seen_sectors(self) -> np.ndarray:
+        """Which toroidal sectors hold a voxel some channel sees (a boolean per sector): the others add nothing to any signal."""
+        if getattr(self, "_seen_sectors", None) is None:
+            mask = np.zeros(self.grid.n_phi, dtype=bool)
+            mask[self.sector_of_voxel()[self._seen]] = True
+            self._seen_sectors = mask
+        return self._seen_sectors
 
     def sector_of_voxel(self) -> np.ndarray:
         """The toroidal sector (phi index) of every voxel."""

@@ -605,7 +605,7 @@ class Emis3D:
         composites = cfg.get("composites") or {}
         models = {comp["model"] for name in cfg["models"] if name in composites for comp in composites[name]["components"]}
         models |= {name for name in cfg["models"] if name not in composites}
-        if any(MODELS.get(model, {}).get("field_aligned") for model in models):
+        if any(MODELS.get(model, {}).get("field_aligned") and not MODELS[model].get("traced") for model in models):
             self._parametric_map_paths(cfg, *self._parametric_matrices())
 
     def _parametric_template(self, model: str, cfg: dict, names: list, matrices: list, fixed: dict):
@@ -632,7 +632,9 @@ class Emis3D:
                 raise ValueError(f"the {model} model needs the run config's injector: (an injector in {self.info['tokamakName']}'s settings)")
             template_cfg["injector"] = dataclasses.asdict(self.injector)
         template_cfg.update(fixed or {})
-        if spec.get("field_aligned"):
+        if spec.get("traced"):  # its field line is traced at every trial: the turns to follow, and no mapping
+            template_cfg["numTransits"] = int(cfg.get("transits", 1))
+        elif spec.get("field_aligned"):
             paths = self._parametric_map_paths(cfg, names, matrices)
             template_cfg["mapPath"], template_cfg["mapPaths"] = paths[-1], paths
         with warnings.catch_warnings():

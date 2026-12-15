@@ -139,7 +139,7 @@ def test_run_config_solver_and_parametric_block():
     for block, match in bad:
         with pytest.raises(ValueError, match=match):
             RunConfig.from_dict({**RUN, "solver": "parametric", "parametric": block})
-    assert set(MODELS) == {"ring", "tube", "shell", "asymshell", "helical", "helical_psi", "spray_spot"}
+    assert set(MODELS) == {"ring", "tube", "shell", "asymshell", "helical", "helical_psi", "spray_spot", "helicalring"}
 
 
 def test_run_config_a_and_b_bounds():
@@ -453,7 +453,7 @@ def test_asymmetric_shell_is_brighter_on_its_side(rings):
     shell.info["asym_amp"] = 0.0
     sym = shell.calc_emissivity(np.array([R0, R0]), np.array([z0 + 0.55, z0 - 0.55]), phi=np.array([0.0]), emissionName="fluxShell")["fluxShell"]
     assert sym[0] == pytest.approx(top / 2) and sym[1] > 0
-    assert set(MODELS) == {"ring", "tube", "shell", "asymshell", "helical", "helical_psi", "spray_spot"}
+    assert set(MODELS) == {"ring", "tube", "shell", "asymshell", "helical", "helical_psi", "spray_spot", "helicalring"}
 
 
 @pytest.fixture(scope="module")

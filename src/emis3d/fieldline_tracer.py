@@ -21,6 +21,7 @@ Sign convention: B_phi = -F/R, the same sign the old code used (-bcentr).
 """
 
 import matplotlib.pyplot as plt
+import numba as nb
 import numpy as np
 import scipy
 from scipy.integrate import solve_ivp
@@ -87,6 +88,100 @@ def field_of(gfile, mirror_helicity: bool = False) -> MagneticField:
     if bool(mirror_helicity) not in fields:
         fields[bool(mirror_helicity)] = MagneticField(gfile, mirror_helicity)
     return fields[bool(mirror_helicity)]
+
+
+@nb.njit(cache=True)
+def _table_rhs(fR, fZ, ok, r0, z0, inv_hr, inv_hz, r, z):
+    """(dR/dphi, dz/dphi, valid) at (r, z): bilinear between the table's four nearest points; not valid outside it or its mask."""
+    x = (r - r0) * inv_hr
+    y = (z - z0) * inv_hz
+    if not (x >= 0.0 and y >= 0.0):  # also catches NaN
+        return 0.0, 0.0, False
+    i, j = int(x), int(y)
+    if i >= fR.shape[0] - 1 or j >= fR.shape[1] - 1:
+        return 0.0, 0.0, False
+    if not (ok[i, j] and ok[i + 1, j] and ok[i, j + 1] and ok[i + 1, j + 1]):
+        return 0.0, 0.0, False
+    a, b = x - i, y - j
+    w00, w10, w01, w11 = (1.0 - a) * (1.0 - b), a * (1.0 - b), (1.0 - a) * b, a * b
+    return (w00 * fR[i, j] + w10 * fR[i + 1, j] + w01 * fR[i, j + 1] + w11 * fR[i + 1, j + 1],
+            w00 * fZ[i, j] + w10 * fZ[i + 1, j] + w01 * fZ[i, j + 1] + w11 * fZ[i + 1, j + 1], True)
+
+
+@nb.njit(cache=True)
+def _trace_table(fR, fZ, ok, r0, z0, inv_hr, inv_hz, start_r, start_z, h, n_steps):
+    """Fourth-order Runge-Kutta steps of h [rad] from (start_r, start_z); NaN from where the line leaves the table's valid region."""
+    R = np.full(n_steps + 1, np.nan)
+    Z = np.full(n_steps + 1, np.nan)
+    r, z = start_r, start_z
+    _, _, valid = _table_rhs(fR, fZ, ok, r0, z0, inv_hr, inv_hz, r, z)
+    if not valid:
+        return R, Z
+    R[0], Z[0] = r, z
+    for i in range(n_steps):
+        a1, b1, v1 = _table_rhs(fR, fZ, ok, r0, z0, inv_hr, inv_hz, r, z)
+        a2, b2, v2 = _table_rhs(fR, fZ, ok, r0, z0, inv_hr, inv_hz, r + 0.5 * h * a1, z + 0.5 * h * b1)
+        a3, b3, v3 = _table_rhs(fR, fZ, ok, r0, z0, inv_hr, inv_hz, r + 0.5 * h * a2, z + 0.5 * h * b2)
+        a4, b4, v4 = _table_rhs(fR, fZ, ok, r0, z0, inv_hr, inv_hz, r + h * a3, z + h * b3)
+        if not (v1 and v2 and v3 and v4):
+            break
+        r += h * (a1 + 2.0 * a2 + 2.0 * a3 + a4) / 6.0
+        z += h * (b1 + 2.0 * b2 + 2.0 * b3 + b4) / 6.0
+        _, _, valid = _table_rhs(fR, fZ, ok, r0, z0, inv_hr, inv_hz, r, z)
+        if not valid:
+            break
+        R[i + 1], Z[i + 1] = r, z
+    return R, Z
+
+
+class FieldTable:
+    """
+    The field-line equations of an equilibrium, dR/dphi and dz/dphi,
+    tabulated on a regular (R, z) grid, so that one field line is traced in
+    tens of microseconds (compiled Runge-Kutta steps between table points)
+    instead of the tens of milliseconds trace_many takes for a single line.
+    For a model whose field line moves at every trial of a fit (the
+    parametric solver's helicalring); a fit makes thousands of them.
+
+    r_limits, z_limits : the region tabulated [m] (clipped to the g-file's)
+    spacing            : the table's grid spacing [m]
+    inside             : optional callable((N, 2) array of R, z) -> bool array:
+                         where a line may be (the vessel). A line stops where
+                         it leaves the region or the table; from there on
+                         trace() gives NaN.
+    The lines agree with trace_many to well under a millimetre over a few
+    transits (the tests check it), which is far below any structure's width.
+    """
+
+    def __init__(self, gfile, r_limits, z_limits, spacing: float = 0.005, inside=None, mirror_helicity: bool = False):
+        field = field_of(gfile, mirror_helicity)
+        r_lo, r_hi = max(float(r_limits[0]), float(field.r[0])), min(float(r_limits[1]), float(field.r[-1]))
+        z_lo, z_hi = max(float(z_limits[0]), float(field.z[0])), min(float(z_limits[1]), float(field.z[-1]))
+        if not (r_hi > r_lo and z_hi > z_lo):
+            raise ValueError(f"the region R {r_limits}, z {z_limits} does not overlap the equilibrium's grid")
+        self.r = np.linspace(r_lo, r_hi, max(int(np.ceil((r_hi - r_lo) / spacing)) + 1, 2))
+        self.z = np.linspace(z_lo, z_hi, max(int(np.ceil((z_hi - z_lo) / spacing)) + 1, 2))
+        RR, ZZ = np.meshgrid(self.r, self.z, indexing="ij")
+        rhs = field.rhs(0.0, np.concatenate([RR.ravel(), ZZ.ravel()]))
+        self.fR = np.ascontiguousarray(rhs[: RR.size].reshape(RR.shape))
+        self.fZ = np.ascontiguousarray(rhs[RR.size:].reshape(RR.shape))
+        ok = np.isfinite(self.fR) & np.isfinite(self.fZ)
+        if inside is not None:
+            ok &= np.asarray(inside(np.column_stack([RR.ravel(), ZZ.ravel()])), dtype=bool).reshape(RR.shape)
+        self.ok = np.ascontiguousarray(ok)
+        self._inv = (1.0 / (self.r[1] - self.r[0]), 1.0 / (self.z[1] - self.z[0]))
+
+    def trace(self, startR: float, startZ: float, direction: int, turns: float, steps_per_turn: int = 720) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        One field line from (startR, startZ), `turns` toroidal turns in
+        `direction` (+1: increasing phi, -1: decreasing): (the toroidal angle
+        travelled [rad, from 0], R, z), NaN from where the line stops.
+        """
+        n_steps = int(np.ceil(float(turns) * int(steps_per_turn)))
+        h = (1.0 if direction >= 0 else -1.0) * 2.0 * np.pi / int(steps_per_turn)
+        R, Z = _trace_table(self.fR, self.fZ, self.ok, float(self.r[0]), float(self.z[0]), self._inv[0], self._inv[1],
+                            float(startR), float(startZ), h, n_steps)
+        return np.arange(n_steps + 1) * abs(h), R, Z
 
 
 def trace_many(gfile, startR, startZ, startPhi: float, NumTor: int, NumTransits: float = 1.0, mirror_helicity: bool = False,

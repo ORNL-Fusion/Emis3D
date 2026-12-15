@@ -61,6 +61,16 @@ MODELS = {
     # line; the bounds default to the vessel and the cone. Carried along the field like the helical model
     "spray_spot": {"distType": "FieldAligned", "emission": "fieldAligned", "field_aligned": True, "source": "spray", "fixed_plane": True,
                    "params": {"spray_s": None, "spray_offset_deg": None, "sigma_R": (0.02, 0.3), "sigma_z": (0.02, 0.3)}},
+    # The library's HelicalRing (radDist.HelicalRingOnGrid): the field line through (startR, startZ) with the same
+    # cross-section about it at every angle, sigma_z [m] across the flux surfaces and sigma_z x sigma_R along them
+    # (sigma_R is an elongation, not a length). Its decay is for the counter-clockwise direction and decay_cw for
+    # the clockwise one (both take bounds.b): the asymmetric Gaussian of the library's helical radDists. Its line
+    # is traced at every trial ("traced"), so it needs no field-line mapping. Its parameters differ widely in how far
+    # they move the signals (a centimetre of startR against a unit of sigma_R), which the polish must be told
+    # ("polish": scaled by the Jacobian), or it creeps to its limit of evaluations
+    "helicalring": {"distType": "HelicalRingOnGrid", "emission": "helicalRing", "field_aligned": True, "traced": True,
+                    "polish": {"x_scale": "jac"},
+                    "params": {"startR": None, "startZ": None, "sigma_R": (0.2, 5.0), "sigma_z": (0.02, 0.5), "decay_cw": None}},
 }
 NEEDS_INJECTOR = ("spray_spot",)
 
@@ -73,10 +83,14 @@ def default_bounds(template) -> dict:
         half = float(template.info["injector"]["divergence_deg"]) / 2.0
         out["spray_s"] = (0.0, float(template.info["spray_length"]))
         out["spray_offset_deg"] = (-half, half)
+    if "decay_cw" in template.info:  # helicalring's clockwise decay (a fit gives it its decay's bounds, the run config's bounds.b)
+        from emis3d.globals import DECAY_BOUNDS
+
+        out["decay_cw"] = tuple(DECAY_BOUNDS["exponential"])
     return out
 # The helical model's source plane: with vary_peak_rad_location the toroidal angle phi_source [deg]
 # is fitted within peak_shift_max_degrees of the injector (the whole structure rotates with it)
-NEEDS_EQUILIBRIUM = ("shell", "asymshell", "helical", "helical_psi", "spray_spot")
+NEEDS_EQUILIBRIUM = ("shell", "asymshell", "helical", "helical_psi", "spray_spot", "helicalring")
 PERIODIC_PARAMS = ("rotationAngle", "theta_center")  # their range's ends are not limits
 
 
@@ -179,12 +193,13 @@ def comparison_table(results: list) -> str:
     """The fitted models, best (lowest AIC) first: chi2/N, AIC, delta AIC, parameters, flags."""
     ranked = sorted(results, key=lambda r: r.aic)
     best = ranked[0].aic if ranked else 0.0
-    lines = [f"{'model':7s} {'chi2/N':>7s} {'AIC':>9s} {'dAIC':>7s} {'k':>3s}  parameters"]
+    w = max([7] + [len(r.model) for r in ranked])  # the name column: as wide as the longest name (helicalring, a composite's)
+    lines = [f"{'model':{w}s} {'chi2/N':>7s} {'AIC':>9s} {'dAIC':>7s} {'k':>3s}  parameters"]
     for r in ranked:
         params = ", ".join(f"{k} {v:.3g}" for k, v in r.values.items())
-        lines.append(f"{r.model:7s} {r.chi2 / max(r.n_data, 1):7.2f} {r.aic:9.1f} {r.aic - best:7.1f} {r.n_params:3d}  {params}")
+        lines.append(f"{r.model:{w}s} {r.chi2 / max(r.n_data, 1):7.2f} {r.aic:9.1f} {r.aic - best:7.1f} {r.n_params:3d}  {params}")
         if r.at_bounds:
-            lines.append(f"{'':7s} {'':>7s} {'':>9s} {'':>7s} {'':>3s}  ! at bounds: {'; '.join(r.at_bounds)}")
+            lines.append(f"{'':{w}s} {'':>7s} {'':>9s} {'':>7s} {'':>3s}  ! at bounds: {'; '.join(r.at_bounds)}")
     return "\n".join(lines)
 
 
@@ -219,13 +234,15 @@ class ParametricFit:
         if scale_def not in SCALE_DEFS:
             raise ValueError(f"the parametric fit supports scale_def {', '.join(SCALE_DEFS)}, not {scale_def!r}")
         self.model, self.spec, self.template = model, MODELS[model], template
+        self.polish_kws = dict(self.spec.get("polish") or {})  # settings of the least-squares polish (refine)
         self.matrices = list(matrices)
         self.scale_def, self.mu = scale_def, float(np.deg2rad(injection_deg))
         self.emission = self.spec["emission"]
         self.supersample = supersample
         self.fixed = dict(fixed or {})
 
-        defaults = default_bounds(template)
+        # (a second decay, helicalring's clockwise one, takes the decay's bounds unless it is given its own)
+        defaults = {**default_bounds(template), "decay_cw": tuple(b_bounds if b_bounds is not None else DECAY_BOUNDS["exponential"])}
         self.bounds = {}
         for name, b in self.spec["params"].items():
             if name in self.fixed:
@@ -508,7 +525,7 @@ class ParametricFit:
             res = (d - self._scale_ref(d, X.sum(axis=1)) * (X @ a)) / sig
             return np.concatenate([res, step_residuals(vals, near, steps, self.bounds)]) if near else res
 
-        fit = minimize(residual, pars, method="least_squares")
+        fit = minimize(residual, pars, method="least_squares", **getattr(self, "polish_kws", {}))
         fitted = cast(Any, fit).params
         values = {n: float(fitted[n].value) for n in list(self.names) + self.amp_names}
         stderr = {n: (float(fitted[n].stderr) if fitted[n].stderr is not None else None) for n in values}
@@ -586,6 +603,7 @@ class CompositeFit(ParametricFit):
         self.fixed: dict = {}
         self.bounds: dict = {}
         self.comps = []
+        self.polish_kws: dict = {}  # of the least-squares polish: what any component's model asks for
         names_seen = set()
         for cname, model, template, cbounds, cfixed in components:
             if model not in MODELS:
@@ -594,7 +612,8 @@ class CompositeFit(ParametricFit):
                 raise ValueError(f"component names must be distinct identifiers, got {cname!r}")
             names_seen.add(cname)
             spec = MODELS[model]
-            defaults = default_bounds(template)
+            self.polish_kws.update(spec.get("polish") or {})
+            defaults = {**default_bounds(template), "decay_cw": decay_bounds}  # helicalring's clockwise decay: the decay's bounds
             comp = {"name": cname, "model": model, "spec": spec, "template": template, "emission": spec["emission"],
                     "field_aligned": bool(spec.get("field_aligned")), "shape": []}
             for pname, b in spec["params"].items():
