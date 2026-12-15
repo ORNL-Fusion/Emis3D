@@ -405,6 +405,7 @@ def _init_time_worker(run_config: str, ws, settings: dict | None = None) -> None
     handler.setLevel(logging.WARNING)
     handler.addFilter(_TimePrefix())
     logging.getLogger().addHandler(handler)
+    Emis3D.warn_data_units = False  # this process only: the run that started it has said it
     e = Emis3D(runConfigName=run_config, workspace=ws)
     e.info["numProcessorsFitting"] = 1  # the fitted shape's own amplitude fit stays in this process
     e.info.update(settings or {})
@@ -776,7 +777,10 @@ def check(run_config, workspace=None, sample: int = 3) -> list[Finding]:
         ok(f"cameras found: {sorted(cfg.BOLOMETERS)}")
 
     # --- Data files
+    from emis3d import units as data_units
+
     data_channels = set()
+    unit_not_given = []
     meas = ws.path("measurements", tokamak=cfg.tokamakName, shot=cfg.shot)
     for cam, entry in cfg.BOLOMETERS.items():
         f = meas / str((entry or {}).get("dataFileName", ""))
@@ -804,6 +808,22 @@ def check(run_config, workspace=None, sample: int = 3) -> list[Finding]:
             err(f"{cam}: time(s) {outside} (dt {dt:g}) outside the data, which runs from {t.min():g} to {t.max():g}")
         else:
             ok(f"{cam}: {f.name}, {len(chans)} channels, data from {t.min():g} to {t.max():g}")
+        # the unit the run config gives the file, against the file's own label when it has one
+        declared = (entry or {}).get("data_units", cfg.data_units)
+        try:
+            label = data_units.parse(np.asarray(h["DATA_CALIBRATED_UNITS"]).item()) if "DATA_CALIBRATED_UNITS" in h else None
+        except ValueError:
+            label = None
+        if declared is None:
+            unit_not_given.append(cam + (f" ({f.name} says {label.label})" if label else ""))
+        elif label is not None and not label.same_as(data_units.parse(declared)):
+            warn(f"{cam}: {f.name} says its data are in {label.label}; the run config says {data_units.parse(declared).label}, which is used")
+        else:
+            ok(f"{cam}: data in {data_units.parse(declared).label}")
+    if unit_not_given:
+        models = "W/m2 (Brightness)" if cfg.solver == "parametric" else "the unit the library's radDists were made in"
+        warn(f"data_units is not given for {', '.join(unit_not_given)}: the files are read as {models}, unconverted. "
+             "The radiated power is in watts only if that is what they hold; set data_units to the files' unit (e.g. 'W/m2', 'W/(m2 sr)', 'kW/m2', 'W')")
 
     ok(f"solver: {cfg.solver}; bounds a {cfg.amplitude_bounds()}, b {cfg.decay_bounds()}")
 

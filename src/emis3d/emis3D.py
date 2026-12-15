@@ -110,6 +110,7 @@ from emis3d.util import (
 )
 from emis3d.radDistFitting import RadDistFitting
 from emis3d.radDist import Helical, HelicalRing
+from emis3d import units as data_units
 
 # --- Fit weight assigned to dead / zero-signal channels so the minmizer ignores
 # them.
@@ -180,8 +181,10 @@ class Emis3D:
                 # the fitted step is built into each time's winner (a self-contained radDist), so the
                 # pipeline only evaluates it
                 self.info["scale_def"] = "constant"
+            self._convert_data_units()
         else:
             self._load_radDists()
+            self._convert_data_units()  # to the unit of the library just loaded
             self._prune_channel_order_to_radDists()
 
     def eval_times(self) -> list[float]:
@@ -988,6 +991,102 @@ class Emis3D:
             temp_["badChannels"] = listed | zero
 
             self.data["observed"][bolo_] = temp_
+
+    # A time-fitting worker loads the same files as the run that started it, which has said this already
+    warn_data_units = True
+
+    def _model_units(self) -> str | None:
+        """
+        The quantity the synthetic signals are in: Brightness with the
+        parametric solver, otherwise what the library's radDists were made
+        in (None when they are not all in the same one, or none is loaded).
+        """
+        config = getattr(self, "config", None)
+        if config is not None and config.solver == "parametric":
+            return "Brightness"
+        synth = self.data.get("synthetic", {})
+        radDists = list(synth.get("locIndependent", {}).values())
+        for group in synth.get("locDependent", {}).values():
+            radDists += list(group.values())
+        found = {rd.info.get("units") for rd in radDists}
+        return found.pop() if len(found) == 1 else None
+
+    def _channel_etendues(self, bolo: str, channels: list, wanted: str) -> np.ndarray:
+        """Each channel's etendue [m2 sr] from the finest geometry matrix (NaN: the channel has no row in it)."""
+        config = getattr(self, "config", None)
+        if config is None or config.solver != "parametric":
+            raise ValueError(f"{bolo}: {wanted} takes each channel's etendue, which solver: library does not have. "
+                             "Make the library in the unit of the data (units: in the library config), or use solver: parametric")
+        _, matrices = self._parametric_matrices()
+        by_tag = dict(zip(matrices[-1].channels, np.asarray(matrices[-1].etendues, dtype=float), strict=True))
+        return np.array([by_tag.get(str(c), np.nan) for c in channels], dtype=float)
+
+    def _convert_data_units(self) -> None:
+        """
+        Bring each camera's data from the unit the run config gives its file
+        (data_units, for the run or in the camera's BOLOMETERS entry) to the
+        unit of the models, errors included (emis3d.units). Without
+        data_units the numbers are left as they are, as before, and a file
+        whose own label (DATA_CALIBRATED_UNITS, which the DIII-D saver
+        writes) names another unit is warned about. What was done is kept in
+        self.data_units, by camera.
+        """
+        target = self._model_units()
+        self.data_units = {}
+        for bolo_, obs in self.data.get("observed", {}).items():
+            entry = self.info["BOLOMETERS"][bolo_] or {}
+            file_name = os.path.basename(str(entry.get("dataFileName", bolo_)))
+            declared = entry.get("data_units", self.info.get("data_units"))
+            try:
+                label = data_units.parse(np.asarray(obs["DATA_CALIBRATED_UNITS"]).item()) if "DATA_CALIBRATED_UNITS" in obs else None
+            except ValueError:
+                label = None  # a label this does not read says nothing either way
+            record = {"declared": None, "file_label": label.text if label else None, "units": target, "factor": None}
+            self.data_units[bolo_] = record
+
+            if declared is None:
+                if label is not None and target is not None and self.warn_data_units and not label.same_as(data_units.DataUnit(target, 1.0, target)):
+                    constant = "" if data_units.needs_etendue(label, target) else f" (a factor of {data_units.factor(label, target):.4g} in the radiated power)"
+                    logger.warning("%s: %s says its data are in %s, but they are read as %s [%s], the unit of the models%s. "
+                                   "Give the files' unit in the run config to have them converted: data_units: '%s'",
+                                   bolo_, file_name, label.label, target, data_units.SI_UNIT[target], constant, label.text)
+                continue
+
+            unit = data_units.parse(declared)
+            record["declared"] = unit.text
+            if target is None:
+                raise ValueError(f"data_units: the library's radDists are not all in the same unit, so there is no one unit to bring the data ({unit.label}) to")
+            if label is not None and self.warn_data_units and not label.same_as(unit):
+                logger.warning("%s: %s says its data are in %s; the run config says %s, which is used", bolo_, file_name, label.label, unit.label)
+            etendue = None
+            if data_units.needs_etendue(unit, target):
+                etendue = self._channel_etendues(bolo_, list(obs["channelOrder"]), f"converting its data from {unit.label} to {target}")
+                missing = {str(c) for c, e in zip(obs["channelOrder"], etendue, strict=True) if not np.isfinite(e) or e <= 0}
+                etendue = np.where(np.isfinite(etendue) & (etendue > 0), etendue, np.nan)
+                obs["badChannels"] = set(obs.get("badChannels", set())) | missing  # no etendue, no value in the models' unit
+            by = data_units.factor(unit, target, etendue)
+            record["factor"] = by if np.ndim(by) == 0 else np.asarray(by, dtype=float)
+            by = by if np.ndim(by) == 0 else np.asarray(by, dtype=float)[:, None]
+            obs["DATA_CALIBRATED"] = np.asarray(obs["DATA_CALIBRATED"], dtype=float) * by
+            if "DATA_CALIBRATED_ERROR" in obs:
+                obs["DATA_CALIBRATED_ERROR"] = np.abs(np.asarray(obs["DATA_CALIBRATED_ERROR"], dtype=float) * by)
+            shown = f"x {record['factor']:.4g}" if np.ndim(record["factor"]) == 0 else "by each channel's etendue"
+            logger.info("%s: data in %s, brought to %s [%s] (%s)", bolo_, unit.label, target, data_units.SI_UNIT[target], shown)
+
+    def units_summary(self) -> dict:
+        """
+        The units of a run's numbers, for its results: the fitted signals,
+        the radiated power, and what the run config gave each camera's data.
+        The power is in watts only when the data's unit is known, so a
+        camera without data_units is named.
+        """
+        cameras = getattr(self, "data_units", {}) or {}
+        target = self._model_units()
+        unstated = sorted(name for name, rec in cameras.items() if rec["declared"] is None)
+        power = "W" if not unstated else f"W if the files of {', '.join(unstated)} are in {data_units.SI_UNIT.get(target, 'the unit of the models')} (data_units is not given for them)"
+        return {"signals": f"{target} [{data_units.SI_UNIT[target]}]" if target in data_units.SI_UNIT else None, "total_power": power,
+                "data_units": {name: rec["declared"] for name, rec in cameras.items()},
+                "file_labels": {name: rec["file_label"] for name, rec in cameras.items() if rec["file_label"]}}
 
     def _create_master_channel_order(self) -> None:
         """

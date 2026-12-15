@@ -412,7 +412,7 @@ def selftest(workdir: str | Path | None = None, pixel_samples: int = 50, verbose
 
     run = ws_dir / "runs/selftest/run.yaml"
     run.write_text(yaml.safe_dump({
-        "tokamakName": NAME, "shot": 1, "tstart": 10.0, "dt": 0.2, "injectionLocation": inj,
+        "tokamakName": NAME, "shot": 1, "tstart": 10.0, "dt": 0.2, "injectionLocation": inj, "data_units": "W/m2",
         "radDistDirectories_LocIndependent": ["ring"], "radDistDirectories_LocDependent": [],
         "BOLOMETERS": bolos, "scale_def": "exponential",
         "enable_dphi_scaling": True, "vary_peak_rad_location": False,

@@ -25,6 +25,13 @@ dt: 0.3 # Averaging window
 enable_dphi_scaling: True # False = the program will not vary the constant by the scale factor
 scale_def: "linear" # Options: "linear", "exponential", "constant"
 
+# The unit of the measurement files: "W/m2" (brightness, the line-integrated emissivity), "W/(m2 sr)" (radiance,
+# the foil power over the etendue), "W" (the foil power), with a prefix or cm2 where the files have one (kW/m2,
+# W/cm2), or the quantity by name (Brightness, Radiance, Power). The data are converted to the unit of the models
+# when they are loaded. A camera can have its own data_units in its entry below. Left out: the files are taken
+# to be in the unit of the models already. tools/DIII-D/sxrSavers/radiation.py labels what it saves W / (m2 sr)
+# data_units: 'W/(m2 sr)'
+
 # Path for each data file relative to the workspace 'measurements' location (see `emis3d paths`)
 BOLOMETERS:
   SX90PF:

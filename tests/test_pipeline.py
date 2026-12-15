@@ -112,7 +112,7 @@ def errors(findings):
 
 
 def test_a_good_run_config_passes(tmp_path):
-    run = write_workspace(tmp_path, tstart=9.5, tend=10.5, Nt=3)
+    run = write_workspace(tmp_path, tstart=9.5, tend=10.5, Nt=3, data_units="W/m2")
     found = check(run)
     assert errors(found) == [] and "warning" not in levels(found)
     assert any("3 evaluation time(s)" in f.message for f in found)

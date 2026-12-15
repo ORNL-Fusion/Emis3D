@@ -159,6 +159,7 @@ def summary(emis) -> dict:
         "settings": {k: info.get(k) for k in ("solver", "scale_def", "error_definition", "error_floor", "error_relative", "fit_method", "dt",
                                               "injectionLocation", "injector", "enable_dphi_scaling", "vary_peak_rad_location", "toroidal_floor")},
         "angles": "radians (phi, peak_phi); degrees where a name ends in _deg",
+        "units": emis.units_summary() if hasattr(emis, "units_summary") else None,
         "times": times,
         "results": [time_summary(emis, t) for t in times],
     })

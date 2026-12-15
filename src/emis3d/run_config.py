@@ -13,13 +13,14 @@ from dataclasses import dataclass, field, fields
 
 import numpy as np
 from emis3d.globals import SCALE_DEFINITIONS, ERROR_DEFINITIONS, FIT_METHODS, SOLVERS, AMPLITUDE_BOUNDS, DECAY_BOUNDS
+from emis3d.units import parse as parse_unit
 
 
 @dataclass
 class RunConfig:
     # --- What is being analysed
     BOLOMETERS: dict  # cameras to fit: name -> {dataFileName, scalingFactor (default 1), badChannels (default []),
-    #                     error_floor, error_relative (override the run-wide values for that camera)}
+    #                     error_floor, error_relative, data_units (override the run-wide values for that camera)}
     shot: int  # shot number; also used in result file names and path templates
     tokamakName: str | None = None  # machine, e.g. "JET"; selects machines/, measurements/, raddists/, equilibria/
 
@@ -66,6 +67,13 @@ class RunConfig:
     # (DATA_CALIBRATED_ERROR in the measurement files, as scripts/process_bolometer_data.py and the
     # DIII-D saver write it), taken over the averaging window. Every data file must have it
     use_data_errors: bool = False
+    # The unit of the measurement files (emis3d.units): a quantity in SI, "Brightness" [W/m2, the line-integrated
+    # emissivity], "Radiance" [W/(m2 sr), the foil power over the etendue] or "Power" [W, on the foil], or the unit
+    # itself with its prefix: "W/m2", "kW/m2", "W/cm2", "W/(m2 sr)", "mW", ... The data are converted to the unit of
+    # the models when they are loaded (brightness = 4 pi radiance = 4 pi power / etendue). A camera's own data_units,
+    # in its BOLOMETERS entry, replaces this one for that camera. Not given: the files are taken to be in the unit of
+    # the models already (W/m2 with solver: parametric; the library's units with solver: library)
+    data_units: str | None = None
 
     # --- Fitting
     fit_method: str = "least_squares"  # or "differential_evolution" (global, slower; for a fitted peak location)
@@ -120,6 +128,11 @@ class RunConfig:
             raise ValueError(f"Unknown error_definition {self.error_definition!r}: {hint}")
         if self.fit_method not in FIT_METHODS:
             raise ValueError(f"Unknown fit_method: {self.fit_method!r}; choose from {FIT_METHODS}")
+        if self.data_units is not None:
+            try:
+                parse_unit(self.data_units)
+            except ValueError as e:
+                raise ValueError(f"data_units: {e}") from None
         for name in ("warn_at_bounds", "progress"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} must be true or false, got {getattr(self, name)!r}")
@@ -145,9 +158,14 @@ class RunConfig:
                 v = (bolo or {}).get(key)
                 if v is not None and not (isinstance(v, (int, float)) and v >= 0):
                     raise ValueError(f"BOLOMETERS.{name}.{key} must be a number >= 0")
-            unknown = sorted(set(bolo or {}) - {"dataFileName", "scalingFactor", "badChannels", "error_floor", "error_relative"})
+            if (bolo or {}).get("data_units") is not None:
+                try:
+                    parse_unit(bolo["data_units"])
+                except ValueError as e:
+                    raise ValueError(f"BOLOMETERS.{name}.data_units: {e}") from None
+            unknown = sorted(set(bolo or {}) - {"dataFileName", "scalingFactor", "badChannels", "error_floor", "error_relative", "data_units"})
             if unknown:
-                raise ValueError(f"BOLOMETERS.{name}: unknown key(s) {unknown}; it takes dataFileName, scalingFactor, badChannels, error_floor, error_relative")
+                raise ValueError(f"BOLOMETERS.{name}: unknown key(s) {unknown}; it takes dataFileName, scalingFactor, badChannels, error_floor, error_relative, data_units")
         # --- Uncertainty block: known options, calibration for configured cameras only
         from emis3d.uncertainty import UncertaintyConfig
 

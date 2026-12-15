@@ -66,6 +66,7 @@ RUN_TEMPLATE = """\
 tokamakName: MOCK                         # the built-in synthetic machine; e.g. DIII-D once it is in machines/
 shot: 1
 tstart: 10.0                              # evaluation time, in the units of the measurement files (tend, Nt for several)
+data_units: W/m2                          # the unit of the measurement files: W/m2, kW/m2, W/cm2, W/(m2 sr), W, ... (converted to the models')
 dt: 0.3                                   # averaging half-width around each evaluation time [ms]
 injectionLocation: 225                    # [deg, Emis3D convention]
 
